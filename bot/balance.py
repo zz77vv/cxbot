@@ -1,4 +1,4 @@
-"""三目标积分查询服务（内置短时内存缓存，避免批量查询高频刷 /balance 触发限流）。"""
+"""多目标积分查询服务（内置短时内存缓存，避免批量查询高频刷 /balance 触发限流）。"""
 from __future__ import annotations
 
 import asyncio

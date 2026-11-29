@@ -23,7 +23,6 @@ from telegram.ext import (
 from .db import beijing_date
 from .targets import JR_FREE_DAILY_LIMIT, TARGETS
 from .utils import ProgressEditor, split_text
-from .zhy import ZHYResult, classify_zhy_result, format_3ys_batch_summary, parse_3ys_batch
 
 log = logging.getLogger(__name__)
 
@@ -36,9 +35,8 @@ COMMANDS = {
     "jr": "巨人查询（支持 /jr+内容 与多行批量）",
     "jrpre": "手动预过全账号巨人验证（可加 force 强制）",
     "hw": "核武器私聊查询（支持多行批量）",
-    "3ys": "中核验旧三要素（支持多行批量汇总）",
     "qd": "手动触发全账号签到",
-    "jf": "查询全账号三平台积分",
+    "jf": "查询全账号各平台积分",
     "status": "查看协议号与运行状态",
     "release": "手动取消并释放进行中的请求",
     "login": "私聊登录添加协议号",
@@ -115,7 +113,6 @@ async def sync_admin_menu(bot, admin_id: int) -> None:
 def register_handlers(application: Application, app) -> None:
     balance_lock = asyncio.Lock()
     hw_batch_lock = asyncio.Lock()
-    zhy_batch_lock = asyncio.Lock()
 
     async def admin_only(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = update.effective_user
@@ -218,7 +215,7 @@ def register_handlers(application: Application, app) -> None:
             await msg.reply_text("已有积分查询正在进行，请稍候。")
             return
         async with app.track_request("jf", "/jf 积分查询"), balance_lock:
-            progress = await msg.reply_text("⏳ 正在查询全账号三平台积分，最多等待 4 分钟…")
+            progress = await msg.reply_text("⏳ 正在查询全账号各平台积分，最多等待 4 分钟…")
             try:
                 results = await app.balances.query_all()
             except asyncio.CancelledError:
@@ -480,103 +477,6 @@ def register_handlers(application: Application, app) -> None:
                 lines.append(f"• {phone}：{label}（{r.reason}）")
             await _deliver_text(update.effective_chat.id, context.bot, editor, "\n".join(lines))
 
-    async def on_3ys(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        msg = update.effective_message
-        parts = (msg.text or "").split(maxsplit=1)
-        body = parts[1].strip() if len(parts) == 2 else ""
-        if not body:
-            await msg.reply_text(
-                "用法：/3ys 姓名 身份证 手机号\n支持多行批量核验（每行一条，自动去重并汇总结果）。"
-            )
-            return
-
-        items, errors = parse_3ys_batch(body)
-        if errors:
-            preview = "\n".join(errors[:10])
-            more = f"\n…另有 {len(errors) - 10} 行格式错误" if len(errors) > 10 else ""
-            await msg.reply_text(f"❌ 格式校验未通过（未消耗金币）：\n{preview}{more}")
-            return
-        if not items:
-            await msg.reply_text("用法：/3ys 姓名 身份证 手机号")
-            return
-        if zhy_batch_lock.locked():
-            await msg.reply_text("已有旧三要素批量核验进行中，请稍候。")
-            return
-
-        chat_id = update.effective_chat.id
-        if len(items) == 1:
-            name, id_card, phone = items[0]
-            async with app.track_request("3ys", f"/3ys {_short_label(name)}"):
-                progress = await msg.reply_text("⏳ 正在提交中核验旧三要素…")
-                editor = ProgressEditor(progress)
-                try:
-                    res = await app.zhy.verify_old_3ys(
-                        name, id_card, phone, on_progress=editor.update
-                    )
-                except asyncio.CancelledError:
-                    await _mark_cancelled(editor, "🛑 旧三要素核验已手动取消并释放。")
-                    raise
-                if not res.ok:
-                    await editor.update(f"❌ 旧三要素核验失败：{res.reason}", force=True)
-                    return
-                prefix = "♻️（命中缓存）\n" if res.from_cache else ""
-                await _deliver_text(chat_id, context.bot, editor, prefix + res.text)
-            return
-
-        async with zhy_batch_lock, app.track_request("3ys", f"/3ys 批量({len(items)}条)"):
-            summary = await msg.reply_text(
-                f"📦 旧三要素批量核验：共 {len(items)} 条（已去重），准备并发调度…"
-            )
-            summary_ed = ProgressEditor(summary, min_interval=1.0)
-            collected: dict[int, ZHYResult] = {}
-            try:
-                entries, stopped_reason = await app.zhy.verify_old_3ys_batch(
-                    items,
-                    on_progress=summary_ed.update,
-                    should_stop=lambda: not app.accepting or app.pool.stopping,
-                    collected=collected,
-                )
-            except asyncio.CancelledError:
-                partial_entries = [(items[i], collected[i]) for i in sorted(collected)]
-                remain = len(items) - len(partial_entries)
-                await _mark_cancelled(
-                    summary_ed,
-                    f"🛑 旧三要素批量已手动取消并释放（已完成 {len(partial_entries)}/{len(items)}，未执行 {remain}）。",
-                )
-                if partial_entries:
-                    report = format_3ys_batch_summary(
-                        partial_entries, total=len(items), stopped_reason="手动取消"
-                    )
-                    for chunk in split_text(report):
-                        try:
-                            await asyncio.wait_for(
-                                context.bot.send_message(chat_id=chat_id, text=chunk), 2.0
-                            )
-                        except Exception:
-                            break
-                raise
-
-            match_cnt = sum(1 for _, r in entries if classify_zhy_result(r) == "match")
-            mismatch_cnt = sum(1 for _, r in entries if classify_zhy_result(r) == "mismatch")
-            err_cnt = len(entries) - match_cnt - mismatch_cnt
-            remain = len(items) - len(entries)
-            if stopped_reason:
-                await summary_ed.update(
-                    f"⚠️ 旧三要素批量提前暂停：🟢 {match_cnt} ｜ 🔴 {mismatch_cnt} ｜ 🟡 {err_cnt}（未执行 {remain}）\n原因：{stopped_reason}",
-                    force=True,
-                )
-            else:
-                await summary_ed.update(
-                    f"✅ 旧三要素批量完成（共 {len(items)} 条）：🟢 一致 {match_cnt} ｜ 🔴 不一致 {mismatch_cnt} ｜ 🟡 出错/失败 {err_cnt}",
-                    force=True,
-                )
-            if entries:
-                report = format_3ys_batch_summary(
-                    entries, total=len(items), stopped_reason=stopped_reason
-                )
-                for chunk in split_text(report):
-                    await context.bot.send_message(chat_id=chat_id, text=chunk)
-
     async def on_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not update.effective_chat or update.effective_chat.type != "private":
             await update.effective_message.reply_text("登录只能在管理员私聊中进行。")
@@ -619,7 +519,6 @@ def register_handlers(application: Application, app) -> None:
     application.add_handler(CommandHandler("jf", on_balance))
     application.add_handler(CommandHandler("hw", on_hw))
     application.add_handler(CommandHandler("jrpre", on_jrpre))
-    application.add_handler(CommandHandler("3ys", on_3ys))
     application.add_handler(CommandHandler("login", on_login))
     application.add_handler(CommandHandler("cancel", on_cancel))
     # block=False 确保 /jr 等待人工验证回调时不会被阻塞
