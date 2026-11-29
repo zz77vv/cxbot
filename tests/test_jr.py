@@ -178,6 +178,9 @@ async def test_jr_manual_verify_fallback_does_not_block_global_rpc_semaphore(tmp
         admin_release.set()
         res = await asyncio.wait_for(task, 5.0)
         assert res.ok and res.kind == "text" and "验证后结果" in res.text
+        from bot.db import beijing_date
+        meta = await db.get_account_meta("10003")
+        assert meta["jr_preverify_date"] == beijing_date()
     finally:
         await db.close()
 

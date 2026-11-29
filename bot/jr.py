@@ -483,6 +483,7 @@ class JRService:
             return None, f"暂无可用协议号（{detail}）。", fatal
 
     async def _resubmit_after_verify(self, client, account: Account, original_query: str):
+        await self.db.set_jr_preverify_date(account.phone)
         meta = await self.db.get_account_meta(account.phone)
         if meta["jr_membership"] != "member":
             await self.db.set_jr_cooldown(account.phone, time.time() + JR_FREE_COOLDOWN_SECONDS)
@@ -1024,20 +1025,20 @@ class JRService:
                         cb = await asyncio.wait_for(
                             msg.click(chosen.row, chosen.col), self.cfg.reply_timeout
                         )
-                        passed = "验证通过" in (getattr(cb, "message", "") or "")
-                        next_msg = None
-                        if not passed:
-                            next_msg = await wait_reply(
-                                client,
-                                JR.username,
-                                msg.id,
-                                lambda m: not is_pending_message(m),
-                                self.cfg.reply_timeout,
-                                original=msg,
-                                old_sig=old_sig,
-                                rpc_timeout=self.cfg.reply_timeout,
-                            )
-                            passed = bool(next_msg and "验证通过" in (getattr(next_msg, "text", "") or ""))
+                    passed = "验证通过" in (getattr(cb, "message", "") or "")
+                    next_msg = None
+                    if not passed:
+                        next_msg = await wait_reply(
+                            client,
+                            JR.username,
+                            msg.id,
+                            lambda m: not is_pending_message(m),
+                            self.cfg.reply_timeout,
+                            original=msg,
+                            old_sig=old_sig,
+                            rpc_timeout=self.cfg.reply_timeout,
+                        )
+                        passed = bool(next_msg and "验证通过" in (getattr(next_msg, "text", "") or ""))
                     if passed:
                         # 验证通过即止步，不重发探测词，避免白扣额度或积分
                         await self.db.set_jr_preverify_date(account.phone, today)

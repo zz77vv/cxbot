@@ -20,6 +20,7 @@ from telegram.ext import (
     filters,
 )
 
+from .db import beijing_date
 from .targets import JR_FREE_DAILY_LIMIT, TARGETS
 from .utils import ProgressEditor, split_text
 from .zhy import ZHYResult, classify_zhy_result, format_3ys_batch_summary, parse_3ys_batch
@@ -149,6 +150,7 @@ def register_handlers(application: Application, app) -> None:
                     ck_by_phone.setdefault(row["phone"], []).append(f"{bot_names[row['bot_key']]}:{st}")
 
             now = time.time()
+            today = beijing_date(now)
             lines = ["📡 协议号运行状态"]
             for acc in accounts:
                 meta = meta_map.get(acc.phone, {})
@@ -167,6 +169,8 @@ def register_handlers(application: Application, app) -> None:
                 else:
                     used = await app.db.get_jr_daily_usage(acc.phone)
                     extras.append(f"JR今日 {used}/{JR_FREE_DAILY_LIMIT}")
+                if meta.get("jr_preverify_date") == today:
+                    extras.append("JR已验")
                 suffix = f"（{' · '.join(extras)}）" if extras else ""
                 lines.append(f"• {acc.phone}：{st}{suffix}")
                 if acc.phone in ck_by_phone:

@@ -237,22 +237,31 @@ def recognize_duplicate_char_sync(
             raise OCRError("InvalidConfidence")
         raise OCRError("LowConfidence")
 
-    # 2. 第二级：对倾斜/未达成双视图一致的切分块做 ±10° 微旋与单视图投票兜底
+    # 2. 第二级：对倾斜/被细线遮挡的切分块先试去细线切片，再试 ±10° 微旋与单视图投票兜底
     if len(segment_crops) >= 2:
         vote_counts: dict[str, int] = {}
         vote_confs: dict[str, float] = {}
         for idx, crop in enumerate(segment_crops):
             best = segment_best[idx]
             if best is None:
-                for angle in (-10, 10):
-                    rot = crop.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
-                    reading = _safe_classify(_to_png_bytes(rot), engine)
+                left, right = merged[idx]
+                denoised_crop = _tight_crop_with_padding(
+                    denoised, left, right, threshold=max(150, used_threshold + 20)
+                )
+                fallback_views = (
+                    denoised_crop,
+                    crop.rotate(-10, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255)),
+                    crop.rotate(10, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255)),
+                )
+                for fv in fallback_views:
+                    reading = _safe_classify(_to_png_bytes(fv), engine)
                     if reading is None:
                         continue
                     t, s = normalize_text(reading[0]), reading[1]
                     if t and t[0] in candidate_set and s is not None and math.isfinite(s) and OCR_MIN_CONFIDENCE <= s <= 1:
                         if best is None or s > best[1]:
                             best = (t[0], s)
+                            break
             if best is not None:
                 ch, sc = best
                 vote_counts[ch] = vote_counts.get(ch, 0) + 1
