@@ -85,30 +85,28 @@ class BalanceService:
                         client.send_message(target.username, target.balance_cmd),
                         self.pool.cfg.reply_timeout,
                     )
-                    observed = False
 
-                    def _matched(msg) -> bool:
-                        nonlocal observed
-                        text = getattr(msg, "text", "") or ""
-                        if text:
-                            observed = True
-                        return parse_balance_text(text, target) is not None
+                observed = False
 
-                    reply = await wait_reply(
-                        client,
-                        target.username,
-                        sent.id,
-                        _matched,
-                        target.balance_timeout,
-                        rpc_timeout=self.pool.cfg.reply_timeout,
-                    )
+                def _matched(msg) -> bool:
+                    nonlocal observed
+                    text = getattr(msg, "text", "") or ""
+                    if text:
+                        observed = True
+                    return parse_balance_text(text, target) is not None
+
+                reply = await wait_reply(
+                    client,
+                    target.username,
+                    sent.id,
+                    _matched,
+                    target.balance_timeout,
+                    rpc_timeout=self.pool.cfg.reply_timeout,
+                )
                 if reply is not None:
                     val = parse_balance_text(getattr(reply, "text", ""), target)
                     if val is not None:
-                        if self.cache_ttl > 0:
-                            self._cache[cache_key] = (val, time.monotonic() + self.cache_ttl)
-                        if self.on_balance_updated:
-                            self.on_balance_updated(account.phone, target.key, val)
+                        self.set_cached(account.phone, target.key, val)
                         return BalanceResult(ok=True, value=val)
                 return BalanceResult(
                     ok=False,

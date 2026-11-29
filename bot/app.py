@@ -43,12 +43,12 @@ class BotApp:
         self.db = Database(cfg.database)
         self.pool = UserbotPool(cfg, self.db)
         self.ocr = OCRService(timeout=cfg.ocr_timeout)
-        self.hw = HWService(cfg, self.pool)
         self.balances = BalanceService(
             self.pool,
             cache_ttl=cfg.balance_cache_ttl,
             on_balance_updated=self._on_balance_updated,
         )
+        self.hw = HWService(cfg, self.pool, self.balances)
         self.checkins = CheckinService(self.pool, self.db)
         self.manual_verify = ManualVerifyManager(cfg)
         self.jr = JRService(cfg, self.db, self.pool, self.balances, self.ocr, self.manual_verify)

@@ -21,6 +21,8 @@ log = logging.getLogger(__name__)
 
 RESULT_WAIT = 90.0
 EXPORT_WAIT = 120.0
+BUSY_WAIT_TIMEOUT = 20.0
+BUSY_POLL_INTERVAL = 1.5
 INSUFFICIENT_COOLDOWN = 900.0  # 盒能不足的账号 15 分钟内跳过，避免批量反复踩坑
 CHARGE_LINE_RE = re.compile(r"消耗\s*[0-9]+\s*盒能")
 INSUFFICIENT_RE = re.compile(r"^\s*(?:[❌⚠️💰💲]\s*)*(?:盒能|余额|积分)不足(?:[\s，。！!：:]|$)")
@@ -79,9 +81,10 @@ def _reply_to_id(msg) -> int | None:
 
 
 class HWService:
-    def __init__(self, cfg: Config, pool: UserbotPool):
+    def __init__(self, cfg: Config, pool: UserbotPool, balances=None):
         self.cfg = cfg
         self.pool = pool
+        self.balances = balances
         self.lock = asyncio.Lock()
         self._insufficient_until: dict[str, float] = {}
 
@@ -148,6 +151,8 @@ class HWService:
                 btn = find_hw_export_button(reply)
                 if btn is None and not extract_hw_text(reply) and is_hw_insufficient(reply):
                     self._insufficient_until[account.phone] = time.monotonic() + INSUFFICIENT_COOLDOWN
+                    if self.balances is not None:
+                        self.balances.set_cached(account.phone, HW.key, 0)
                     return None, True
 
                 if btn is not None:
@@ -183,8 +188,12 @@ class HWService:
                     if file_msg is None:
                         return HWResult(ok=False, kind="error", reason="等待核武器导出 TXT 超时。"), False
                     path, name = await self._download_txt(client, file_msg)
+                    if self.balances is not None:
+                        self.balances.invalidate(account.phone, HW.key)
                     return HWResult(ok=True, kind="file", file_path=str(path), file_name=name), False
 
+                if self.balances is not None:
+                    self.balances.invalidate(account.phone, HW.key)
                 return HWResult(ok=True, kind="text", text=extract_hw_text(reply)), False
         except AccountUnavailable:
             return None, True
@@ -202,24 +211,48 @@ class HWService:
             return HWResult(ok=False, kind="error", reason="已有核武器查询进行中，请稍候。")
 
         async with self.lock:
-            online = [
-                acc for acc in self.pool.accounts.values()
-                if acc.state == AccountState.ONLINE and not acc.lock.locked()
-            ]
-            if not online:
-                return HWResult(ok=False, kind="error", reason="当前没有在线空闲的协议号。", fatal_batch=True)
+            deadline = time.monotonic() + BUSY_WAIT_TIMEOUT
+            notified_busy = False
+            while True:
+                online = [
+                    acc for acc in self.pool.accounts.values()
+                    if acc.state == AccountState.ONLINE
+                ]
+                if not online:
+                    return HWResult(ok=False, kind="error", reason="当前没有在线的协议号。", fatal_batch=True)
 
-            eligible = [acc for acc in online if not self._is_in_insufficient_cooldown(acc.phone)]
-            if not eligible:
-                return HWResult(
-                    ok=False,
-                    kind="error",
-                    reason="所有在线协议号近期均提示盒能不足（15 分钟内自动跳过；可发 /jf 刷新余额解除）。",
-                    fatal_batch=True,
-                )
+                eligible = [acc for acc in online if not self._is_in_insufficient_cooldown(acc.phone)]
+                if not eligible:
+                    return HWResult(
+                        ok=False,
+                        kind="error",
+                        reason="所有在线协议号近期均提示盒能不足（15 分钟内自动跳过；可发 /jf 刷新余额解除）。",
+                        fatal_batch=True,
+                    )
+
+                idle = [acc for acc in eligible if not acc.lock.locked()]
+                if idle:
+                    break
+                if time.monotonic() >= deadline:
+                    return HWResult(ok=False, kind="error", reason="在线协议号持续忙碌，请稍后再试。", fatal_batch=True)
+                if on_progress and not notified_busy:
+                    await on_progress("⏳ 协议号正忙（如后台签到/查询），短暂等待空闲账号…")
+                    notified_busy = True
+                await asyncio.sleep(min(BUSY_POLL_INTERVAL, max(0.05, deadline - time.monotonic())))
+
+            if self.balances is not None:
+                def _sort_key(acc: Account) -> tuple[int, int]:
+                    cached = self.balances.peek_cached(acc.phone, HW.key)
+                    if cached is None:
+                        return (1, 0)
+                    if cached > 0:
+                        return (0, -cached)
+                    return (2, 0)
+
+                idle.sort(key=_sort_key)
 
             insufficient_count = 0
-            for acc in eligible:
+            for acc in idle:
                 res, try_next = await self._query_with_account(acc, text, on_progress)
                 if res is not None:
                     return res

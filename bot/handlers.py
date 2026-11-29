@@ -148,6 +148,7 @@ def register_handlers(application: Application, app) -> None:
 
             now = time.time()
             today = beijing_date(now)
+            usage_map = await app.db.all_jr_daily_usage(today)
             lines = ["📡 协议号运行状态"]
             for acc in accounts:
                 meta = meta_map.get(acc.phone, {})
@@ -164,7 +165,7 @@ def register_handlers(application: Application, app) -> None:
                 if mem == "member":
                     extras.append("JR会员")
                 else:
-                    used = await app.db.get_jr_daily_usage(acc.phone)
+                    used = usage_map.get(acc.phone, 0)
                     extras.append(f"JR今日 {used}/{JR_FREE_DAILY_LIMIT}")
                 if meta.get("jr_preverify_date") == today:
                     extras.append("JR已验")
@@ -176,6 +177,8 @@ def register_handlers(application: Application, app) -> None:
             online_cnt = sum(1 for a in accounts if a.state.value == "online")
             active = app.list_active_requests(exclude_current=True)
             lines.append(f"\n总账号：{len(accounts)} ｜ 在线：{online_cnt} ｜ 进行中请求：{len(active)}")
+            if app.jr.preverify_lock.locked():
+                lines.append("🔐 后台状态：巨人预验证进行中")
             if active:
                 now_mono = time.monotonic()
                 for req in active:
@@ -515,10 +518,10 @@ def register_handlers(application: Application, app) -> None:
     application.add_handler(CommandHandler(["start", "help"], on_start_help))
     application.add_handler(CommandHandler("status", on_status, block=False))
     application.add_handler(CommandHandler(["release", "stop"], on_release, block=False))
-    application.add_handler(CommandHandler("qd", on_checkin))
-    application.add_handler(CommandHandler("jf", on_balance))
-    application.add_handler(CommandHandler("hw", on_hw))
-    application.add_handler(CommandHandler("jrpre", on_jrpre))
+    application.add_handler(CommandHandler("qd", on_checkin, block=False))
+    application.add_handler(CommandHandler("jf", on_balance, block=False))
+    application.add_handler(CommandHandler("hw", on_hw, block=False))
+    application.add_handler(CommandHandler("jrpre", on_jrpre, block=False))
     application.add_handler(CommandHandler("login", on_login))
     application.add_handler(CommandHandler("cancel", on_cancel))
     # block=False 确保 /jr 等待人工验证回调时不会被阻塞

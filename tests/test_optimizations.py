@@ -384,3 +384,156 @@ async def test_hold_account_quick_reconnects_on_transient_disconnect(tmp_path):
         client.connect.assert_awaited_once()
     finally:
         await db.close()
+
+
+async def test_db_all_jr_daily_usage_batch(tmp_path):
+    cfg = _cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        await db.inc_jr_daily_usage("10001", "2026-11-29")
+        await db.inc_jr_daily_usage("10001", "2026-11-29")
+        await db.inc_jr_daily_usage("10002", "2026-11-29")
+        await db.inc_jr_daily_usage("10003", "2026-11-28")
+
+        usage = await db.all_jr_daily_usage("2026-11-29")
+        assert usage == {"10001": 2, "10002": 1}
+    finally:
+        await db.close()
+
+
+async def test_hw_waits_for_briefly_busy_account_and_prefers_higher_cached_balance(tmp_path, monkeypatch):
+    import bot.hw as hw_mod
+
+    monkeypatch.setattr(hw_mod, "BUSY_POLL_INTERVAL", 0.05)
+    cfg = _cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        c1 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(10, "q", out=True)),
+            get_messages=AsyncMock(return_value=[_msg(11, "❌ 盒能不足", reply_to=10)]),
+        )
+        c2 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(20, "q", out=True)),
+            get_messages=AsyncMock(return_value=[_msg(21, "查询结果\n姓名：王五\n消耗 1 盒能", reply_to=20)]),
+        )
+        pool = UserbotPool(cfg, db)
+        acc1 = Account("10001", tmp_path / "1.session", c1, AccountState.ONLINE)
+        acc2 = Account("10002", tmp_path / "2.session", c2, AccountState.ONLINE)
+        pool.accounts["10001"] = acc1
+        pool.accounts["10002"] = acc2
+
+        balances = BalanceService(pool, cache_ttl=60)
+        balances.set_cached("10001", hw_mod.HW.key, 5)
+        balances.set_cached("10002", hw_mod.HW.key, 20)
+
+        # 模拟两个账号都在极短时间内被其他任务占用
+        await acc1.lock.acquire()
+        await acc2.lock.acquire()
+
+        async def _release_soon():
+            await asyncio.sleep(0.12)
+            acc1.lock.release()
+            acc2.lock.release()
+
+        hw = HWService(cfg, pool, balances)
+        releaser = asyncio.create_task(_release_soon())
+        res = await hw.query("王五")
+        await releaser
+        assert res.ok and "王五" in res.text
+        # 优先选了缓存盒能更高的 10002，10001 未被调用
+        assert c2.send_message.await_count == 1
+        assert c1.send_message.await_count == 0
+    finally:
+        await db.close()
+
+
+async def test_hw_caches_zero_on_insufficient_balance(tmp_path):
+    import bot.hw as hw_mod
+
+    cfg = _cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        c1 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(10, "q", out=True)),
+            get_messages=AsyncMock(return_value=[_msg(11, "❌ 盒能不足", reply_to=10)]),
+        )
+        pool = UserbotPool(cfg, db)
+        pool.accounts["10001"] = Account("10001", tmp_path / "1.session", c1, AccountState.ONLINE)
+        balances = BalanceService(pool, cache_ttl=60)
+        balances.set_cached("10001", hw_mod.HW.key, 10)
+
+        hw = HWService(cfg, pool, balances)
+        res = await hw.query("赵六")
+        assert not res.ok
+        assert balances.peek_cached("10001", hw_mod.HW.key) == 0
+    finally:
+        await db.close()
+
+
+async def test_jr_preverify_sets_free_cooldown_and_force_free(tmp_path):
+    cfg = _cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        c1 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(1, "probe", out=True)),
+            get_messages=AsyncMock(return_value=[_msg(2, "未找到相关信息")]),
+        )
+        c2 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(3, "probe", out=True)),
+            get_messages=AsyncMock(return_value=[_msg(4, "查询过于频繁，请 45 秒后再试")]),
+        )
+        pool = UserbotPool(cfg, db)
+        acc1 = Account("10001", tmp_path / "1.session", c1, AccountState.ONLINE)
+        acc2 = Account("10002", tmp_path / "2.session", c2, AccountState.ONLINE)
+        pool.accounts["10001"] = acc1
+        pool.accounts["10002"] = acc2
+
+        jr = JRService(cfg, db, pool, SimpleNamespace(), SimpleNamespace(), ManualVerifyManager(cfg))
+        r1 = await jr.preverify_account(acc1)
+        r2 = await jr.preverify_account(acc2)
+        assert r1.status == "already_ok"
+        assert r2.status == "cooldown"
+
+        m1 = await db.get_account_meta("10001")
+        m2 = await db.get_account_meta("10002")
+        assert m1["jr_cooldown_until"] > 0
+        assert m2["jr_membership"] == "free"
+        assert m2["jr_cooldown_until"] > 0
+    finally:
+        await db.close()
+
+
+def test_ocr_second_tier_picks_highest_confidence_across_views():
+    img = Image.new("RGB", (320, 120), "white")
+    draw = ImageDraw.Draw(img)
+    for i in range(4):
+        x0 = 20 + i * 70
+        draw.rectangle((x0, 55, x0 + 30, 100), fill="black")
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+
+    # 第 2 块在第一级双视图失败；进入第二级 3 个视图（0.45, 0.88, 0.50），不应在 0.45 时提前 break
+    readings = iter([
+        ("字", 0.9), ("字", 0.9),
+        ("文", 0.9), ("文", 0.9),
+        ("天", 0.2), ("地", 0.2),
+        ("天", 0.9), ("天", 0.9),
+        ("天", 0.45),  # denoised_crop (< 0.75)
+        ("字", 0.88),  # -10° (>= 0.75) -> 应选中 '字' 而非 '天'
+    ])
+
+    class _Eng:
+        def set_ranges(self, cs):
+            pass
+
+        def classification(self, b, probability=True, png_fix=True):
+            t, c = next(readings)
+            return {"text": t, "confidence": c}
+
+    idx, ch, conf = recognize_duplicate_char_sync(buf.getvalue(), ["文", "字", "天", "地"], _Eng())
+    assert idx == 1 and ch == "字" and conf == pytest.approx(0.88)

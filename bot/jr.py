@@ -429,6 +429,7 @@ class JRService:
                 return None, "尚未登录任何协议号，请先使用 /login 登录。", True
 
             meta_map = await self.db.all_account_meta()
+            usage_map = await self.db.all_jr_daily_usage()
             now = time.time()
             candidates: list[Account] = []
             earliest_retry = 0.0
@@ -441,7 +442,7 @@ class JRService:
                 meta = meta_map.get(acc.phone, {})
                 membership = meta.get("jr_membership", "unknown")
                 if membership != "member":
-                    used = await self.db.get_jr_daily_usage(acc.phone)
+                    used = usage_map.get(acc.phone, 0)
                     if used >= JR_FREE_DAILY_LIMIT:
                         reasons.add("免费号今日额度已满")
                         continue
@@ -491,14 +492,14 @@ class JRService:
             sent = await asyncio.wait_for(
                 client.send_message(JR.username, original_query), self.cfg.reply_timeout
             )
-            reply = await wait_reply(
-                client,
-                JR.username,
-                sent.id,
-                lambda m: not is_pending_message(m),
-                self.cfg.reply_timeout,
-                rpc_timeout=self.cfg.reply_timeout,
-            )
+        reply = await wait_reply(
+            client,
+            JR.username,
+            sent.id,
+            lambda m: not is_pending_message(m),
+            self.cfg.reply_timeout,
+            rpc_timeout=self.cfg.reply_timeout,
+        )
         return reply, sent.id
 
     async def _solve_verification(
@@ -526,17 +527,17 @@ class JRService:
                 stage1_clicked = True
                 async with self.pool.rpc_slot():
                     cb = await asyncio.wait_for(msg.click(chosen.row, chosen.col), self.cfg.reply_timeout)
-                    passed = "验证通过" in (getattr(cb, "message", "") or "")
-                    reply = await wait_reply(
-                        client,
-                        JR.username,
-                        msg.id,
-                        lambda m: not is_pending_message(m),
-                        self.cfg.reply_timeout,
-                        original=msg,
-                        old_sig=old_sig,
-                        rpc_timeout=self.cfg.reply_timeout,
-                    )
+                passed = "验证通过" in (getattr(cb, "message", "") or "")
+                reply = await wait_reply(
+                    client,
+                    JR.username,
+                    msg.id,
+                    lambda m: not is_pending_message(m),
+                    self.cfg.reply_timeout,
+                    original=msg,
+                    old_sig=old_sig,
+                    rpc_timeout=self.cfg.reply_timeout,
+                )
                 passed = passed or bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
                 if passed:
                     return await self._resubmit_after_verify(client, account, original_query)
@@ -606,20 +607,20 @@ class JRService:
 
             async with self.pool.rpc_slot():
                 cb = await asyncio.wait_for(msg.click(chosen.row, chosen.col), self.cfg.reply_timeout)
-                passed = "验证通过" in (getattr(cb, "message", "") or "")
-                reply = None
-                if not passed:
-                    reply = await wait_reply(
-                        client,
-                        JR.username,
-                        msg.id,
-                        lambda m: not is_pending_message(m),
-                        self.cfg.reply_timeout,
-                        original=msg,
-                        old_sig=old_sig,
-                        rpc_timeout=self.cfg.reply_timeout,
-                    )
-                    passed = bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
+            passed = "验证通过" in (getattr(cb, "message", "") or "")
+            reply = None
+            if not passed:
+                reply = await wait_reply(
+                    client,
+                    JR.username,
+                    msg.id,
+                    lambda m: not is_pending_message(m),
+                    self.cfg.reply_timeout,
+                    original=msg,
+                    old_sig=old_sig,
+                    rpc_timeout=self.cfg.reply_timeout,
+                )
+                passed = bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
 
             if passed:
                 return await self._resubmit_after_verify(client, account, original_query)
@@ -669,15 +670,14 @@ class JRService:
                 return True
             return bool(getattr(m, "document", None) or (getattr(m, "file", None) and getattr(m, "media", None)))
 
-        async with self.pool.rpc_slot():
-            cand = await wait_reply(
-                client,
-                JR.username,
-                baseline,
-                _export_reply,
-                self.cfg.export_timeout,
-                rpc_timeout=self.cfg.reply_timeout,
-            )
+        cand = await wait_reply(
+            client,
+            JR.username,
+            baseline,
+            _export_reply,
+            self.cfg.export_timeout,
+            rpc_timeout=self.cfg.reply_timeout,
+        )
         if cand is None:
             return None, "unknown"
         if any(k in (getattr(cand, "text", "") or "") for k in JR_FREE_EXPORT_KEYWORDS):
@@ -744,16 +744,16 @@ class JRService:
             try:
                 async with self.pool.rpc_slot():
                     await asyncio.wait_for(current.click(r, c), self.cfg.reply_timeout)
-                    changed = await wait_reply(
-                        client,
-                        JR.username,
-                        current.id,
-                        lambda m: not is_pending_message(m),
-                        JR_PAGE_TIMEOUT,
-                        original=current,
-                        old_sig=old_sig,
-                        rpc_timeout=self.cfg.reply_timeout,
-                    )
+                changed = await wait_reply(
+                    client,
+                    JR.username,
+                    current.id,
+                    lambda m: not is_pending_message(m),
+                    JR_PAGE_TIMEOUT,
+                    original=current,
+                    old_sig=old_sig,
+                    rpc_timeout=self.cfg.reply_timeout,
+                )
             except TimeoutError:
                 changed = None
 
@@ -816,15 +816,15 @@ class JRService:
                             sent = await asyncio.wait_for(
                                 client.send_message(JR.username, text), self.cfg.reply_timeout
                             )
-                            after_id = sent.id
-                            reply = await wait_reply(
-                                client,
-                                JR.username,
-                                after_id,
-                                lambda m: not is_pending_message(m),
-                                self.cfg.reply_timeout,
-                                rpc_timeout=self.cfg.reply_timeout,
-                            )
+                        after_id = sent.id
+                        reply = await wait_reply(
+                            client,
+                            JR.username,
+                            after_id,
+                            lambda m: not is_pending_message(m),
+                            self.cfg.reply_timeout,
+                            rpc_timeout=self.cfg.reply_timeout,
+                        )
 
                         if reply is None:
                             return JRResult(ok=False, kind="error", reason="等待巨人回复超时，请稍后再试。")
@@ -877,16 +877,16 @@ class JRService:
                             old_sig = msg_signature(reply)
                             async with self.pool.rpc_slot():
                                 await asyncio.wait_for(reply.click(buy[0], buy[1]), self.cfg.reply_timeout)
-                                reply = await wait_reply(
-                                    client,
-                                    JR.username,
-                                    reply.id,
-                                    lambda m: not is_pending_message(m),
-                                    JR_PAGE_TIMEOUT,
-                                    original=reply,
-                                    old_sig=old_sig,
-                                    rpc_timeout=self.cfg.reply_timeout,
-                                )
+                            reply = await wait_reply(
+                                client,
+                                JR.username,
+                                reply.id,
+                                lambda m: not is_pending_message(m),
+                                JR_PAGE_TIMEOUT,
+                                original=reply,
+                                old_sig=old_sig,
+                                rpc_timeout=self.cfg.reply_timeout,
+                            )
                             if reply is None or classify_message(reply) != "result" or find_buy_button(reply):
                                 return JRResult(ok=False, kind="error", reason="购买后未收到确认结果，请核对上游记录。")
 
@@ -994,10 +994,12 @@ class JRService:
 
                 cd = parse_cooldown_seconds(reply)
                 if cd is not None:
-                    await self.db.set_jr_cooldown(account.phone, time.time() + cd)
+                    await self.db.set_jr_cooldown(account.phone, time.time() + cd, force_free=True)
                     return PreverifyResult("cooldown", f"巨人冷却({cd}s)")
 
                 if classify_message(reply) != "manual":
+                    if meta.get("jr_membership") != "member":
+                        await self.db.set_jr_cooldown(account.phone, time.time() + JR_FREE_COOLDOWN_SECONDS)
                     await self.db.set_jr_preverify_date(account.phone, today)
                     return PreverifyResult("already_ok", "当前免验")
 
@@ -1079,7 +1081,7 @@ class JRService:
                 results.append((acc.phone, res))
                 if res.status == "rate_limited":
                     break
-                if idx < len(accounts) and res.status not in ("skipped", "unavailable"):
+                if idx < len(accounts) and res.status not in ("skipped", "unavailable", "cooldown"):
                     delay = random.uniform(3.0, 10.0) if stagger else random.uniform(1.0, 2.0)
                     await asyncio.sleep(delay)
             return results

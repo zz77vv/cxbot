@@ -40,9 +40,10 @@ class CheckinService:
 
     async def _perform(self, client, target: TargetBot) -> CheckinResult:
         rpc_timeout = self.pool.cfg.reply_timeout
-        sent = await asyncio.wait_for(
-            client.send_message(target.username, target.checkin_cmd), rpc_timeout
-        )
+        async with self.pool.rpc_slot():
+            sent = await asyncio.wait_for(
+                client.send_message(target.username, target.checkin_cmd), rpc_timeout
+            )
         last_msg = None
         old_sig = None
 
@@ -62,7 +63,8 @@ class CheckinService:
             r, c, _ = find_button(msg, (label,))
             old_sig = msg_signature(msg)
             last_msg = msg
-            await asyncio.wait_for(msg.click(r, c), rpc_timeout)
+            async with self.pool.rpc_slot():
+                await asyncio.wait_for(msg.click(r, c), rpc_timeout)
 
         def _confirmed(m) -> bool:
             text = getattr(m, "text", "") or ""
@@ -98,19 +100,18 @@ class CheckinService:
                 if last and now < last + CHECKIN_MIN_INTERVAL:
                     return CheckinResult("skipped", "24小时内已尝试")
 
-                async with self.pool.rpc_slot():
-                    try:
-                        res = await self._perform(client, target)
-                    except FloodWaitError as exc:
-                        await self.pool.mark_flood_wait(account, exc.seconds)
-                        res = CheckinResult("rate_limited", f"限流({exc.seconds}s)")
-                    except TimeoutError:
-                        res = CheckinResult("timeout", "通信超时")
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        log.warning("签到异常 phone=%s target=%s", account.phone, target.name, exc_info=exc)
-                        res = CheckinResult("failed", type(exc).__name__)
+                try:
+                    res = await self._perform(client, target)
+                except FloodWaitError as exc:
+                    await self.pool.mark_flood_wait(account, exc.seconds)
+                    res = CheckinResult("rate_limited", f"限流({exc.seconds}s)")
+                except TimeoutError:
+                    res = CheckinResult("timeout", "通信超时")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("签到异常 phone=%s target=%s", account.phone, target.name, exc_info=exc)
+                    res = CheckinResult("failed", type(exc).__name__)
         except AccountUnavailable:
             return CheckinResult("unavailable", "账号不可用")
 

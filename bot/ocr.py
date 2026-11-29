@@ -261,6 +261,7 @@ def recognize_duplicate_char_sync(
                     if t and t[0] in candidate_set and s is not None and math.isfinite(s) and OCR_MIN_CONFIDENCE <= s <= 1:
                         if best is None or s > best[1]:
                             best = (t[0], s)
+                        if s >= 0.75:
                             break
             if best is not None:
                 ch, sc = best
