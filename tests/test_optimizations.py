@@ -642,3 +642,143 @@ async def test_hw_waits_for_busy_account_after_idle_account_fails_insufficient(t
         assert c2.send_message.await_count == 1
     finally:
         await db.close()
+
+
+async def test_handlers_admin_only_blocks_even_if_reply_fails_and_ignores_edits(tmp_path):
+    from telegram.error import TelegramError
+    from telegram.ext import ApplicationHandlerStop
+    from bot.app import BotApp
+    from bot.handlers import parse_jr_input
+
+    app = BotApp(_cfg(tmp_path))
+    try:
+        admin_only = app.application.handlers[-1][0].callback
+
+        # 1. 非管理员私聊且 reply_text 抛出 TelegramError -> 仍必须阻断
+        priv_msg = SimpleNamespace(reply_text=AsyncMock(side_effect=TelegramError("blocked")))
+        u_non_admin = SimpleNamespace(
+            edited_message=None,
+            effective_user=SimpleNamespace(id=999),
+            effective_chat=SimpleNamespace(type="private"),
+            effective_message=priv_msg,
+        )
+        with pytest.raises(ApplicationHandlerStop):
+            await admin_only(u_non_admin, None)
+        priv_msg.reply_text.assert_awaited_once()
+
+        # 2. 非管理员群聊 -> 静默阻断（不刷屏）
+        grp_msg = SimpleNamespace(reply_text=AsyncMock())
+        u_group = SimpleNamespace(
+            edited_message=None,
+            effective_user=SimpleNamespace(id=999),
+            effective_chat=SimpleNamespace(type="group"),
+            effective_message=grp_msg,
+        )
+        with pytest.raises(ApplicationHandlerStop):
+            await admin_only(u_group, None)
+        grp_msg.reply_text.assert_not_awaited()
+
+        # 3. 管理员编辑历史消息 -> 阻断重放
+        u_edit = SimpleNamespace(
+            edited_message=SimpleNamespace(text="/jr test"),
+            effective_user=SimpleNamespace(id=100),
+            effective_chat=SimpleNamespace(type="private"),
+            effective_message=SimpleNamespace(reply_text=AsyncMock()),
+        )
+        with pytest.raises(ApplicationHandlerStop):
+            await admin_only(u_edit, None)
+
+        assert parse_jr_input("/jr+12345") == "12345"
+    finally:
+        await app.ocr.close()
+
+
+async def test_jr_auto_ocr_pass_skips_wait_reply_and_insufficient_switches_account(tmp_path):
+    cfg = _cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        # 账号 1：自动 OCR 弹窗直接返回"验证通过"，重提后返回积分不足
+        cap1 = _msg(2, "安全验证，请点击下图", buttons=[[_btn("甲"), _btn("乙")]], media=object())
+        cap1.click = AsyncMock(return_value=SimpleNamespace(message="验证通过"))
+        insuff = _msg(4, "积分不足，请先签到或充值")
+        c1 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(side_effect=[_msg(1, "q", out=True), _msg(3, "q", out=True)]),
+            get_messages=AsyncMock(side_effect=[[cap1], [insuff]]),
+            download_media=AsyncMock(return_value=b"fake-img"),
+        )
+        # 账号 2：积分充足，直接返回结果
+        ok_msg = _msg(11, "🔍共1条信息\n换号成功数据")
+        c2 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(10, "q", out=True)),
+            get_messages=AsyncMock(return_value=[ok_msg]),
+        )
+
+        pool = UserbotPool(cfg, db)
+        acc1 = Account("10001", tmp_path / "1.session", c1, AccountState.ONLINE)
+        acc2 = Account("10002", tmp_path / "2.session", c2, AccountState.ONLINE)
+        pool.accounts["10001"] = acc1
+        pool.accounts["10002"] = acc2
+
+        balances = BalanceService(pool, cache_ttl=60)
+        balances.set_cached("10001", JR.key, 50)
+        balances.set_cached("10002", JR.key, 10)
+        ocr = SimpleNamespace(recognize_captcha=AsyncMock(return_value=(0, "甲", 0.96)))
+
+        jr = JRService(cfg, db, pool, balances, ocr, ManualVerifyManager(cfg))
+        res = await jr.query("switch_on_insufficient")
+        assert res.ok and "换号成功数据" in res.text
+        # c1 的 get_messages 只被调用 2 次（收验证码 + 收重提后回复），说明验证通过后跳过了 wait_reply
+        assert c1.get_messages.await_count == 2
+        assert balances.peek_cached("10001", JR.key) == 0
+    finally:
+        await db.close()
+
+
+async def test_checkin_failure_allows_manual_retry_without_24h_lock(tmp_path):
+    cfg = _cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        # 第一次发送后无回复触发超时；第二次返回签到成功
+        client = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(side_effect=[_msg(1, "/checkin", out=True), _msg(2, "/checkin", out=True)]),
+            get_messages=AsyncMock(side_effect=[[], [_msg(3, "签到成功")]]),
+        )
+        pool = UserbotPool(cfg, db)
+        acc = Account("10001", tmp_path / "1.session", client, AccountState.ONLINE)
+        pool.accounts["10001"] = acc
+
+        fast_target = SimpleNamespace(
+            name=JR.name,
+            key=JR.key,
+            username=JR.username,
+            checkin_cmd=JR.checkin_cmd,
+            checkin_buttons=(),
+            checkin_success_keywords=("签到成功",),
+            checkin_timeout=0.05,
+        )
+        ck = CheckinService(pool, db)
+        r1 = await ck.run_one(acc, fast_target)
+        assert r1.status == "timeout"
+
+        # 失败后允许立即再次补签，不被 24h 锁死
+        r2 = await ck.run_one(acc, fast_target)
+        assert r2.status == "success"
+
+        # 真正成功后 24h 内跳过
+        r3 = await ck.run_one(acc, fast_target)
+        assert r3.status == "skipped"
+    finally:
+        await db.close()
+
+
+async def test_app_close_cancels_pending_manual_verify_immediately(tmp_path):
+    from bot.app import BotApp
+
+    app = BotApp(_cfg(tmp_path))
+    fut = asyncio.get_running_loop().create_future()
+    app.manual_verify._pending["tok"] = (fut, 2)
+    await app.close()
+    assert fut.cancelled()

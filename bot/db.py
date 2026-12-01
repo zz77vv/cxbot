@@ -252,13 +252,6 @@ class Database:
 
     # ---------- JR 每日用量 ----------
 
-    async def get_jr_daily_usage(self, phone: str, day: str | None = None) -> int:
-        day = day or beijing_date()
-        row = await self.fetchone(
-            "SELECT used_count FROM jr_usage WHERE phone=? AND usage_date=?", (phone, day)
-        )
-        return int(row["used_count"]) if row else 0
-
     async def all_jr_daily_usage(self, day: str | None = None) -> dict[str, int]:
         day = day or beijing_date()
         rows = await self.fetchall(

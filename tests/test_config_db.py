@@ -62,7 +62,7 @@ async def test_database_lifecycle_and_cache(tmp_path):
         assert meta["jr_membership"] == "member"
         assert meta["jr_cooldown_until"] == 0.0
 
-        assert await db.get_jr_daily_usage("10001") == 0
+        assert await db.all_jr_daily_usage() == {}
         assert await db.inc_jr_daily_usage("10001") == 1
         assert await db.inc_jr_daily_usage("10001") == 2
 

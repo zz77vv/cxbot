@@ -188,6 +188,7 @@ class BotApp:
                 log.warning("停止轮询异常", exc_info=exc)
 
         # 2. 等待在途查询/签到请求自然结束，避免直接断库导致中断
+        self.manual_verify.cancel_all()
         in_flight = tuple(self.active_requests.keys())
         if in_flight:
             log.info("等待 %d 个在途请求完成…", len(in_flight))

@@ -115,14 +115,22 @@ def register_handlers(application: Application, app) -> None:
     hw_batch_lock = asyncio.Lock()
 
     async def admin_only(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.edited_message is not None:
+            raise ApplicationHandlerStop
         user = update.effective_user
         if not user or user.id != app.cfg.admin_id:
-            if update.effective_message:
-                await update.effective_message.reply_text("⛔ 仅限管理员使用本机器人。")
+            if update.effective_chat and update.effective_chat.type == "private" and update.effective_message:
+                try:
+                    await update.effective_message.reply_text("⛔ 仅限管理员使用本机器人。")
+                except TelegramError:
+                    pass
             raise ApplicationHandlerStop
         if not app.accepting:
             if update.effective_message:
-                await update.effective_message.reply_text("⏳ 机器人正在关闭或重启，请稍后再试。")
+                try:
+                    await update.effective_message.reply_text("⏳ 机器人正在关闭或重启，请稍后再试。")
+                except TelegramError:
+                    pass
             raise ApplicationHandlerStop
 
     async def on_start_help(update: Update, context: ContextTypes.DEFAULT_TYPE):

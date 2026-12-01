@@ -319,13 +319,6 @@ class UserbotPool:
                 account.state = AccountState.ERROR
                 raise
 
-    @asynccontextmanager
-    async def use(self, account: Account, *, wait: bool = True):
-        """同时持有账号锁与全局 RPC 信号量，适合常规短时操作。"""
-        async with self.hold_account(account, wait=wait) as client:
-            async with self.rpc_sem:
-                yield client
-
     async def monitor_loop(self) -> None:
         while not self.stopping:
             await asyncio.sleep(self.cfg.reconnect_interval)

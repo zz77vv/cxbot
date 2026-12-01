@@ -417,7 +417,9 @@ class JRService:
             raise FileNotFoundError("下载结果文件失败")
         return actual, name
 
-    async def _pick_account(self, on_progress: ProgressCallback | None) -> tuple[Account | None, str, bool]:
+    async def _pick_account(
+        self, on_progress: ProgressCallback | None, *, exclude_phones: set[str] | None = None
+    ) -> tuple[Account | None, str, bool]:
         """按积分降序选号；返回 (account, error_reason, fatal_batch)。"""
         deadline = time.monotonic() + ACCOUNT_WAIT_TIMEOUT
         while True:
@@ -436,6 +438,9 @@ class JRService:
             reasons: set[str] = set()
 
             for acc in accounts:
+                if exclude_phones and acc.phone in exclude_phones:
+                    reasons.add("积分不足")
+                    continue
                 if acc.state != AccountState.ONLINE:
                     reasons.add("离线/未授权")
                     continue
@@ -528,17 +533,19 @@ class JRService:
                 async with self.pool.rpc_slot():
                     cb = await asyncio.wait_for(msg.click(chosen.row, chosen.col), self.cfg.reply_timeout)
                 passed = "验证通过" in (getattr(cb, "message", "") or "")
-                reply = await wait_reply(
-                    client,
-                    JR.username,
-                    msg.id,
-                    lambda m: not is_pending_message(m),
-                    self.cfg.reply_timeout,
-                    original=msg,
-                    old_sig=old_sig,
-                    rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
-                )
-                passed = passed or bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
+                reply = None
+                if not passed:
+                    reply = await wait_reply(
+                        client,
+                        JR.username,
+                        msg.id,
+                        lambda m: not is_pending_message(m),
+                        self.cfg.reply_timeout,
+                        original=msg,
+                        old_sig=old_sig,
+                        rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+                    )
+                    passed = bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
                 if passed:
                     return await self._resubmit_after_verify(client, account, original_query)
                 if reply is None:
@@ -795,10 +802,11 @@ class JRService:
 
             # 2. 选号并执行（有界换号重试，避免死循环）
             max_attempts = max(len(self.pool.accounts) * 2, 5)
+            excluded_phones: set[str] = set()
             for _ in range(max_attempts):
                 if on_progress:
                     await on_progress("🔎 正在选择可用协议号…")
-                account, err, fatal = await self._pick_account(on_progress)
+                account, err, fatal = await self._pick_account(on_progress, exclude_phones=excluded_phones)
                 if account is None:
                     return JRResult(ok=False, kind="error", reason=err, fatal_batch=fatal)
 
@@ -855,6 +863,16 @@ class JRService:
                             continue
 
                         if kind == "failed":
+                            reply_text = getattr(reply, "text", "") or ""
+                            if "积分不足" in reply_text or "余额不足" in reply_text:
+                                if hasattr(self.balances, "set_cached"):
+                                    self.balances.set_cached(account.phone, JR.key, 0)
+                                else:
+                                    self.balances.invalidate(account.phone, JR.key)
+                                excluded_phones.add(account.phone)
+                                if on_progress:
+                                    await on_progress(f"⚠️ 尾号 {account.phone[-4:]} 积分不足，自动切换其他协议号…")
+                                continue
                             self.balances.invalidate(account.phone, JR.key)
                             return JRResult(ok=False, kind="error", reason="巨人返回查询失败或积分不足。")
 

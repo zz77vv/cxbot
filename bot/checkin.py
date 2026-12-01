@@ -22,6 +22,7 @@ from .userbots import (
 
 log = logging.getLogger(__name__)
 MANUAL_TIMEOUT = 240.0
+CHECKIN_RETRY_COOLDOWN = 1800
 
 
 @dataclass(frozen=True)
@@ -93,14 +94,14 @@ class CheckinService:
     async def run_one(self, account: Account, target: TargetBot) -> CheckinResult:
         try:
             async with self.pool.hold_account(account) as client:
-                # 24 小时检查放在账号锁内，杜绝定时调度与 /qd 并发撞车双签
+                # 24 小时检查放在账号锁内，杜绝定时调度与 /qd 并发撞车双签；失败/超时允许手动补签
                 now = time.time()
                 row = await self.db.init_checkin(
                     account.phone, target.key, now + self.rng.uniform(0, CHECKIN_MIN_INTERVAL)
                 )
-                last = max(row["last_attempt_at"], row["last_success_at"])
+                last = row["last_success_at"]
                 if last and now < last + CHECKIN_MIN_INTERVAL:
-                    return CheckinResult("skipped", "24小时内已尝试")
+                    return CheckinResult("skipped", "24小时内已签到")
 
                 try:
                     res = await self._perform(client, target)
@@ -118,10 +119,12 @@ class CheckinService:
             return CheckinResult("unavailable", "账号不可用")
 
         finished = time.time()
-        next_at = max(
-            finished + CHECKIN_MIN_INTERVAL + self.rng.uniform(0, CHECKIN_JITTER_MAX),
-            account.flood_until,
+        delay_next = (
+            CHECKIN_MIN_INTERVAL + self.rng.uniform(0, CHECKIN_JITTER_MAX)
+            if res.status == "success"
+            else CHECKIN_RETRY_COOLDOWN
         )
+        next_at = max(finished + delay_next, account.flood_until)
         await self.db.record_checkin(
             account.phone,
             target.key,
@@ -165,7 +168,7 @@ class CheckinService:
                     await asyncio.sleep(wait_s)
                 elif res.status == "skipped":
                     latest = await self.db.get_checkin(account.phone, target.key)
-                    last = max(latest["last_attempt_at"], latest["last_success_at"]) if latest else 0.0
+                    last = latest["last_success_at"] if latest else 0.0
                     remain = (last + CHECKIN_MIN_INTERVAL) - time.time()
                     await asyncio.sleep(max(60.0, min(3600.0, remain)))
             except asyncio.CancelledError:
