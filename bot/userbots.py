@@ -98,11 +98,21 @@ def find_button(message: Any, keywords: tuple[str, ...]) -> tuple[int, int, str]
     return None
 
 
-async def _read_with_retry(coro_factory, rpc_timeout: float, retries: int = 2):
+async def _read_with_retry(coro_factory, rpc_timeout: float, retries: int = 2, rpc_slot=None):
     """仅用于只读 get_messages 的短退避重试，绝不重试发送或点击。"""
     for attempt in range(retries + 1):
         try:
-            return await asyncio.wait_for(coro_factory(), rpc_timeout)
+            if rpc_slot is None:
+                return await asyncio.wait_for(coro_factory(), rpc_timeout)
+            async with rpc_slot():
+                return await asyncio.wait_for(coro_factory(), rpc_timeout)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling() > 0:
+                raise
+            if attempt == retries:
+                raise ConnectionError("telethon_rpc_cancelled") from None
+            await asyncio.sleep(0.6 * (attempt + 1))
         except (ConnectionError, OSError):
             if attempt == retries:
                 raise
@@ -120,6 +130,7 @@ async def wait_reply(
     old_sig: tuple | None = None,
     interval: float = 0.8,
     rpc_timeout: float = 30.0,
+    rpc_slot=None,
 ) -> Any | None:
     """只读轮询目标机器人回复（同时监听原消息编辑与新消息，网络瞬断自动重试）。"""
     async def _poll():
@@ -128,6 +139,7 @@ async def wait_reply(
                 refreshed = await _read_with_retry(
                     lambda: client.get_messages(bot_username, ids=original.id),
                     rpc_timeout,
+                    rpc_slot=rpc_slot,
                 )
                 if (
                     refreshed
@@ -139,6 +151,7 @@ async def wait_reply(
             msgs = await _read_with_retry(
                 lambda: client.get_messages(bot_username, limit=10),
                 rpc_timeout,
+                rpc_slot=rpc_slot,
             )
             for m in sorted(msgs, key=lambda x: x.id):
                 if m.id > after_id and not getattr(m, "out", False) and predicate(m):
@@ -296,6 +309,12 @@ class UserbotPool:
             except FloodWaitError as exc:
                 await self.mark_flood_wait(account, exc.seconds)
                 raise
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling() > 0:
+                    raise
+                account.state = AccountState.ERROR
+                raise ConnectionError("telethon_rpc_cancelled") from None
             except (ConnectionError, OSError):
                 account.state = AccountState.ERROR
                 raise

@@ -498,7 +498,7 @@ class JRService:
             sent.id,
             lambda m: not is_pending_message(m),
             self.cfg.reply_timeout,
-            rpc_timeout=self.cfg.reply_timeout,
+            rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
         )
         return reply, sent.id
 
@@ -536,7 +536,7 @@ class JRService:
                     self.cfg.reply_timeout,
                     original=msg,
                     old_sig=old_sig,
-                    rpc_timeout=self.cfg.reply_timeout,
+                    rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                 )
                 passed = passed or bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
                 if passed:
@@ -618,7 +618,7 @@ class JRService:
                     self.cfg.reply_timeout,
                     original=msg,
                     old_sig=old_sig,
-                    rpc_timeout=self.cfg.reply_timeout,
+                    rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                 )
                 passed = bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
 
@@ -676,7 +676,7 @@ class JRService:
             baseline,
             _export_reply,
             self.cfg.export_timeout,
-            rpc_timeout=self.cfg.reply_timeout,
+            rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
         )
         if cand is None:
             return None, "unknown"
@@ -752,7 +752,7 @@ class JRService:
                     JR_PAGE_TIMEOUT,
                     original=current,
                     old_sig=old_sig,
-                    rpc_timeout=self.cfg.reply_timeout,
+                    rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                 )
             except TimeoutError:
                 changed = None
@@ -823,7 +823,7 @@ class JRService:
                             after_id,
                             lambda m: not is_pending_message(m),
                             self.cfg.reply_timeout,
-                            rpc_timeout=self.cfg.reply_timeout,
+                            rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                         )
 
                         if reply is None:
@@ -885,7 +885,7 @@ class JRService:
                                 JR_PAGE_TIMEOUT,
                                 original=reply,
                                 old_sig=old_sig,
-                                rpc_timeout=self.cfg.reply_timeout,
+                                rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                             )
                             if reply is None or classify_message(reply) != "result" or find_buy_button(reply):
                                 return JRResult(ok=False, kind="error", reason="购买后未收到确认结果，请核对上游记录。")
@@ -987,7 +987,7 @@ class JRService:
                     sent.id,
                     lambda m: not is_pending_message(m),
                     self.cfg.reply_timeout,
-                    rpc_timeout=self.cfg.reply_timeout,
+                    rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                 )
                 if reply is None:
                     return PreverifyResult("failed", "等待回复超时")
@@ -1038,7 +1038,7 @@ class JRService:
                             self.cfg.reply_timeout,
                             original=msg,
                             old_sig=old_sig,
-                            rpc_timeout=self.cfg.reply_timeout,
+                            rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                         )
                         passed = bool(next_msg and "验证通过" in (getattr(next_msg, "text", "") or ""))
                     if passed:

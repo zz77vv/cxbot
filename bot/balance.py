@@ -102,6 +102,7 @@ class BalanceService:
                     _matched,
                     target.balance_timeout,
                     rpc_timeout=self.pool.cfg.reply_timeout,
+                    rpc_slot=self.pool.rpc_slot,
                 )
                 if reply is not None:
                     val = parse_balance_text(getattr(reply, "text", ""), target)

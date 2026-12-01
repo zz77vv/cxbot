@@ -144,6 +144,7 @@ class HWService:
                     _candidate,
                     RESULT_WAIT,
                     rpc_timeout=self.cfg.reply_timeout,
+                    rpc_slot=self.pool.rpc_slot,
                 )
                 if reply is None:
                     return HWResult(ok=False, kind="error", reason="等待核武器回复超时。"), False
@@ -184,6 +185,7 @@ class HWService:
                         _is_txt,
                         EXPORT_WAIT,
                         rpc_timeout=self.cfg.reply_timeout,
+                        rpc_slot=self.pool.rpc_slot,
                     )
                     if file_msg is None:
                         return HWResult(ok=False, kind="error", reason="等待核武器导出 TXT 超时。"), False
@@ -213,6 +215,8 @@ class HWService:
         async with self.lock:
             deadline = time.monotonic() + BUSY_WAIT_TIMEOUT
             notified_busy = False
+            tried: set[str] = set()
+            insufficient_count = 0
             while True:
                 online = [
                     acc for acc in self.pool.accounts.values()
@@ -223,6 +227,8 @@ class HWService:
 
                 eligible = [acc for acc in online if not self._is_in_insufficient_cooldown(acc.phone)]
                 if not eligible:
+                    if insufficient_count:
+                        break
                     return HWResult(
                         ok=False,
                         kind="error",
@@ -230,36 +236,43 @@ class HWService:
                         fatal_batch=True,
                     )
 
-                idle = [acc for acc in eligible if not acc.lock.locked()]
-                if idle:
+                remaining = [acc for acc in eligible if acc.phone not in tried]
+                if not remaining:
                     break
+
+                idle = [acc for acc in remaining if not acc.lock.locked()]
+                if idle:
+                    if self.balances is not None:
+                        def _sort_key(acc: Account) -> tuple[int, int]:
+                            cached = self.balances.peek_cached(acc.phone, HW.key)
+                            if cached is None:
+                                return (1, 0)
+                            if cached > 0:
+                                return (0, -cached)
+                            return (2, 0)
+
+                        idle.sort(key=_sort_key)
+
+                    for acc in idle:
+                        tried.add(acc.phone)
+                        res, try_next = await self._query_with_account(acc, text, on_progress)
+                        if res is not None:
+                            return res
+                        if try_next:
+                            insufficient_count += 1
+                            if on_progress:
+                                await on_progress(f"⚠️ 尾号 {acc.phone[-4:]} 盒能不足或暂忙，自动尝试下一个协议号…")
+                    continue
+
                 if time.monotonic() >= deadline:
+                    if insufficient_count:
+                        break
                     return HWResult(ok=False, kind="error", reason="在线协议号持续忙碌，请稍后再试。", fatal_batch=True)
                 if on_progress and not notified_busy:
                     await on_progress("⏳ 协议号正忙（如后台签到/查询），短暂等待空闲账号…")
                     notified_busy = True
                 await asyncio.sleep(min(BUSY_POLL_INTERVAL, max(0.05, deadline - time.monotonic())))
 
-            if self.balances is not None:
-                def _sort_key(acc: Account) -> tuple[int, int]:
-                    cached = self.balances.peek_cached(acc.phone, HW.key)
-                    if cached is None:
-                        return (1, 0)
-                    if cached > 0:
-                        return (0, -cached)
-                    return (2, 0)
-
-                idle.sort(key=_sort_key)
-
-            insufficient_count = 0
-            for acc in idle:
-                res, try_next = await self._query_with_account(acc, text, on_progress)
-                if res is not None:
-                    return res
-                if try_next:
-                    insufficient_count += 1
-                    if on_progress:
-                        await on_progress(f"⚠️ 尾号 {acc.phone[-4:]} 盒能不足或暂忙，自动尝试下一个协议号…")
             if insufficient_count:
                 return HWResult(
                     ok=False,

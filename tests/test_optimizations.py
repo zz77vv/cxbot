@@ -537,3 +537,108 @@ def test_ocr_second_tier_picks_highest_confidence_across_views():
 
     idx, ch, conf = recognize_duplicate_char_sync(buf.getvalue(), ["文", "字", "天", "地"], _Eng())
     assert idx == 1 and ch == "字" and conf == pytest.approx(0.88)
+
+
+async def test_wait_reply_recovers_spurious_cancelled_error_and_respects_real_cancel():
+    good = _msg(2, "ok")
+    client = SimpleNamespace(
+        get_messages=AsyncMock(side_effect=[asyncio.CancelledError(), [good]])
+    )
+    res = await wait_reply(client, "@bot", 1, lambda m: m.text == "ok", timeout=5.0, interval=0.05)
+    assert res is good
+    assert client.get_messages.await_count == 2
+
+    # 真正的外部 task.cancel() 必须正常抛出 CancelledError
+    slow_client = SimpleNamespace(get_messages=AsyncMock(return_value=[]))
+    task = asyncio.create_task(wait_reply(slow_client, "@bot", 1, lambda m: False, timeout=10.0, interval=0.2))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_hold_account_converts_spurious_cancelled_error_to_connection_error(tmp_path):
+    cfg = _cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        client = SimpleNamespace(is_connected=lambda: True)
+        pool = UserbotPool(cfg, db)
+        acc = Account("10001", tmp_path / "1.session", client, AccountState.ONLINE)
+        pool.accounts["10001"] = acc
+
+        with pytest.raises(ConnectionError, match="telethon_rpc_cancelled"):
+            async with pool.hold_account(acc):
+                raise asyncio.CancelledError()
+        assert acc.state == AccountState.ERROR
+    finally:
+        await db.close()
+
+
+async def test_wait_reply_releases_rpc_slot_between_polls(tmp_path):
+    cfg = _cfg(tmp_path, max_concurrency=1)
+    db = await Database(cfg.database).open()
+    try:
+        pool = UserbotPool(cfg, db)
+        calls = 0
+
+        async def _get_messages(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return [_msg(2, "ok")] if calls >= 2 else []
+
+        client = SimpleNamespace(get_messages=AsyncMock(side_effect=_get_messages))
+        task = asyncio.create_task(
+            wait_reply(
+                client, "@bot", 1, lambda m: m.text == "ok", timeout=5.0, interval=0.2, rpc_slot=pool.rpc_slot
+            )
+        )
+        await asyncio.sleep(0.05)
+        # 在轮询间隔期间，唯一的 rpc_sem 槽位必须可立即被其他协程获取
+        async with asyncio.timeout(0.1):
+            async with pool.rpc_slot():
+                pass
+        res = await task
+        assert res is not None and res.text == "ok"
+    finally:
+        await db.close()
+
+
+async def test_hw_waits_for_busy_account_after_idle_account_fails_insufficient(tmp_path, monkeypatch):
+    import bot.hw as hw_mod
+
+    monkeypatch.setattr(hw_mod, "BUSY_POLL_INTERVAL", 0.05)
+    cfg = _cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        c1 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(10, "q", out=True)),
+            get_messages=AsyncMock(return_value=[_msg(11, "❌ 盒能不足", reply_to=10)]),
+        )
+        c2 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(20, "q", out=True)),
+            get_messages=AsyncMock(return_value=[_msg(21, "查询结果\n姓名：钱七\n消耗 1 盒能", reply_to=20)]),
+        )
+        pool = UserbotPool(cfg, db)
+        acc1 = Account("10001", tmp_path / "1.session", c1, AccountState.ONLINE)
+        acc2 = Account("10002", tmp_path / "2.session", c2, AccountState.ONLINE)
+        pool.accounts["10001"] = acc1
+        pool.accounts["10002"] = acc2
+
+        # 账号 1 空闲（但会盒能不足），账号 2 暂时忙碌并在 0.12s 后释放
+        await acc2.lock.acquire()
+
+        async def _release_acc2():
+            await asyncio.sleep(0.12)
+            acc2.lock.release()
+
+        hw = HWService(cfg, pool)
+        releaser = asyncio.create_task(_release_acc2())
+        res = await hw.query("钱七")
+        await releaser
+        assert res.ok and "钱七" in res.text
+        assert c1.send_message.await_count == 1
+        assert c2.send_message.await_count == 1
+    finally:
+        await db.close()

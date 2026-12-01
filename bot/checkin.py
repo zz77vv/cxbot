@@ -57,6 +57,7 @@ class CheckinService:
                 original=last_msg,
                 old_sig=old_sig,
                 rpc_timeout=rpc_timeout,
+                rpc_slot=self.pool.rpc_slot,
             )
             if msg is None:
                 return CheckinResult("failed", f"未找到按钮[{label}]")
@@ -83,6 +84,7 @@ class CheckinService:
             original=last_msg,
             old_sig=old_sig,
             rpc_timeout=rpc_timeout,
+            rpc_slot=self.pool.rpc_slot,
         )
         if reply is not None:
             return CheckinResult("success", "已签到成功")
