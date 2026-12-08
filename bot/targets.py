@@ -1,4 +1,4 @@
-"""上游目标机器人协议规则配置（中核验 / 巨人 / 核武器）。"""
+"""上游目标机器人协议规则配置（巨人 / 核武器）。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -21,16 +21,6 @@ class TargetBot:
         return self.username.strip().casefold()
 
 
-ZHONGHY = TargetBot(
-    name="中核验",
-    username="@zhonghybot",
-    checkin_cmd="/start",
-    balance_cmd="/start",
-    balance_pattern=r"金币[🪙]?\s*[:：]\s*(\d+)",
-    checkin_buttons=("获得金币", "签到"),
-    checkin_success_keywords=("签到成功", "获得", "当前金币", "金币"),
-)
-
 JR = TargetBot(
     name="巨人",
     username="@jrsgk",
@@ -48,7 +38,7 @@ HW = TargetBot(
     balance_timeout=60.0,
 )
 
-TARGETS: tuple[TargetBot, ...] = (ZHONGHY, JR, HW)
+TARGETS: tuple[TargetBot, ...] = (JR, HW)
 
 # 签到与查询通用常量
 CHECKIN_MIN_INTERVAL = 86400
@@ -65,7 +55,6 @@ JR_VERIFY_KEYWORDS = ("安全验证", "点击下图", "验证")
 JR_PENDING_KEYWORDS = ("正在查询", "查询中", "请稍候", "请稍等")
 JR_EXPORT_KEYWORDS = ("导出数据",)
 JR_FREE_EXPORT_KEYWORDS = ("免费用户暂不支持导出", "请充值后再使用")
-JR_EXPORT_SUCCESS_KEYWORDS = ("成功导出",)
 
 OCR_MAX_ATTEMPTS = 3
 OCR_MIN_CONFIDENCE = 0.35

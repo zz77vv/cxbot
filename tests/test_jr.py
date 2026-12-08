@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from telethon.tl.types import KeyboardButtonCallback
+from telethon.tl.types import KeyboardButtonCallback, KeyboardButtonUrl, MessageEntityPre
 
 from bot.balance import BalanceResult
 from bot.config import Config
@@ -178,5 +178,160 @@ async def test_jr_manual_verify_fallback_does_not_block_global_rpc_semaphore(tmp
         admin_release.set()
         res = await asyncio.wait_for(task, 5.0)
         assert res.ok and res.kind == "text" and "验证后结果" in res.text
+        from bot.db import beijing_date
+        meta = await db.get_account_meta("10003")
+        assert meta["jr_preverify_date"] == beijing_date()
     finally:
         await db.close()
+
+
+async def test_jr_three_empty_result_formats_with_pre_entity_and_url_buttons(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        url_buttons = [[
+            SimpleNamespace(text="频道", button=KeyboardButtonUrl(text="频道", url="https://t.me/a")),
+            SimpleNamespace(text="客服", button=KeyboardButtonUrl(text="客服", url="https://t.me/b")),
+        ]]
+
+        # 1. 代码块标题带 🔴抱歉,未找到相关信息 + 4个URL按钮 + 身份证6行基础信息
+        id_reply = _msg(
+            11,
+            "证件：532929200803051914\n出生: 云南省大理白族自治州云龙县\n性别: 男\n生日: 2008-03-05\n年龄: 18岁\n生肖: 子鼠",
+            buttons=url_buttons,
+        )
+        id_reply.entities = [MessageEntityPre(offset=0, length=10, language="🔴抱歉,未找到相关信息")]
+
+        # 2. 手机号3行基础信息 + URL按钮
+        phone_reply = _msg(
+            21,
+            "手机号：15356921055\n归属地：浙江 金华\n运营商：电信",
+            buttons=url_buttons,
+        )
+
+        # 3. 固定纯文本空结果
+        text_reply = _msg(31, "抱歉，未找到相关信息。")
+
+        # 4. 真实结果带 🔍共5条信息: 且正文含"未找到"不应误判为空
+        real_reply = _msg(41, "🔍共5条信息:\n姓名：张三\n备注：未找到电话")
+
+        client = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(side_effect=[
+                _msg(10, "532929200803051914", out=True),
+                _msg(20, "15356921055", out=True),
+                _msg(30, "王五", out=True),
+                _msg(40, "张三", out=True),
+            ]),
+            get_messages=AsyncMock(side_effect=[[id_reply], [phone_reply], [text_reply], [real_reply]]),
+        )
+        pool = UserbotPool(cfg, db)
+        pool.accounts["10001"] = Account("10001", tmp_path / "1.session", client, AccountState.ONLINE)
+        await db.set_jr_membership("10001", "member")
+        balances = SimpleNamespace(
+            query=AsyncMock(return_value=BalanceResult(ok=True, value=50)),
+            invalidate=lambda *a, **kw: None,
+        )
+        jr = JRService(cfg, db, pool, balances, SimpleNamespace(), ManualVerifyManager(cfg))
+
+        r1 = await jr.query("532929200803051914")
+        assert r1.ok and r1.kind == "empty" and r1.text == "查询空" and not r1.from_cache
+        # 二次查询命中缓存，直接返回查询空且不再发消息
+        r1_cached = await jr.query("532929200803051914")
+        assert r1_cached.ok and r1_cached.kind == "empty" and r1_cached.text == "查询空" and r1_cached.from_cache
+
+        r2 = await jr.query("15356921055")
+        assert r2.ok and r2.kind == "empty" and r2.text == "查询空"
+
+        r3 = await jr.query("王五")
+        assert r3.ok and r3.kind == "empty" and r3.text == "查询空"
+
+        r4 = await jr.query("张三")
+        assert r4.ok and r4.kind == "text" and "姓名：张三" in r4.text
+        assert client.send_message.await_count == 4
+    finally:
+        await db.close()
+
+
+async def test_jr_preverify_passes_ocr_without_resubmitting_and_skips_same_day(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        verify_msg = _msg(2, "安全验证，请点击下图", buttons=[[_btn("甲"), _btn("乙")]], media=object())
+        verify_msg.click = AsyncMock(return_value=SimpleNamespace(message="验证通过"))
+        client = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(1, "110101199001011234", out=True)),
+            get_messages=AsyncMock(return_value=[verify_msg]),
+            download_media=AsyncMock(return_value=b"fake-img"),
+        )
+        pool = UserbotPool(cfg, db)
+        acc = Account("10001", tmp_path / "1.session", client, AccountState.ONLINE)
+        pool.accounts["10001"] = acc
+
+        ocr = SimpleNamespace(recognize_captcha=AsyncMock(return_value=(1, "乙", 0.95)))
+        jr = JRService(cfg, db, pool, SimpleNamespace(), ocr, ManualVerifyManager(cfg))
+
+        r1 = await jr.preverify_account(acc)
+        assert r1.status == "passed"
+        # 验证通过后绝不重发探测词，只发过 1 条探测消息
+        assert client.send_message.await_count == 1
+        verify_msg.click.assert_awaited_once()
+
+        # 同一天再次运行应自动跳过
+        r2 = await jr.preverify_account(acc)
+        assert r2.status == "skipped"
+        assert client.send_message.await_count == 1
+    finally:
+        await db.close()
+
+
+async def test_jr_preverify_already_ok_and_ocr_failure_does_not_prompt_manual(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        ok_reply = _msg(2, "抱歉，未找到相关信息。")
+        c1 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(1, "110101199001011234", out=True)),
+            get_messages=AsyncMock(return_value=[ok_reply]),
+        )
+        verify_msg = _msg(12, "安全验证，请点击下图", buttons=[[_btn("甲"), _btn("乙")]], media=object())
+        c2 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_msg(11, "110101199001011234", out=True)),
+            get_messages=AsyncMock(return_value=[verify_msg]),
+            download_media=AsyncMock(return_value=b"fake-img"),
+        )
+        pool = UserbotPool(cfg, db)
+        a1 = Account("10001", tmp_path / "1.session", c1, AccountState.ONLINE)
+        a2 = Account("10002", tmp_path / "2.session", c2, AccountState.ONLINE)
+        pool.accounts["10001"] = a1
+        pool.accounts["10002"] = a2
+
+        manual = ManualVerifyManager(cfg)
+        manual.ask_admin = AsyncMock()
+        ocr = SimpleNamespace(recognize_captcha=AsyncMock(side_effect=OCRError("LowConfidence")))
+        jr = JRService(cfg, db, pool, SimpleNamespace(), ocr, manual)
+
+        r1 = await jr.preverify_account(a1)
+        r2 = await jr.preverify_account(a2)
+        assert r1.status == "already_ok"
+        assert r2.status == "failed"
+        manual.ask_admin.assert_not_called()
+    finally:
+        await db.close()
+
+
+def test_seconds_until_next_preverify_targets_beijing_window():
+    import random
+    from datetime import datetime
+    from bot.db import BEIJING_TZ
+    from bot.jr import seconds_until_next_preverify
+
+    # 2026-11-29 00:10:00 北京时间 -> 下一次应落在 2026-11-30 00:05~00:35
+    now_dt = datetime(2026, 11, 29, 0, 10, 0, tzinfo=BEIJING_TZ)
+    delay = seconds_until_next_preverify(now_dt.timestamp(), random.Random(42))
+    target_dt = datetime.fromtimestamp(now_dt.timestamp() + delay, BEIJING_TZ)
+    assert target_dt.date().isoformat() == "2026-11-30"
+    assert target_dt.hour == 0 and 5 <= target_dt.minute <= 35

@@ -1,4 +1,4 @@
-"""三目标积分查询服务（内置短时内存缓存，避免批量查询高频刷 /balance 触发限流）。"""
+"""多目标积分查询服务（内置短时内存缓存，避免批量查询高频刷 /balance 触发限流）。"""
 from __future__ import annotations
 
 import asyncio
@@ -52,6 +52,18 @@ class BalanceService:
             return BalanceResult(ok=True, value=cached[0], reason="cached")
         return None
 
+    def peek_cached(self, phone: str, bot_key: str) -> int | None:
+        """只读获取未过期的缓存余额，未命中返回 None。"""
+        hit = self._get_cached((phone, bot_key))
+        return hit.value if hit is not None else None
+
+    def set_cached(self, phone: str, bot_key: str, value: int) -> None:
+        """主动回写余额缓存并触发更新回调（避免重复发查询指令）。"""
+        if self.cache_ttl > 0:
+            self._cache[(phone, bot_key)] = (value, time.monotonic() + self.cache_ttl)
+        if self.on_balance_updated:
+            self.on_balance_updated(phone, bot_key, value)
+
     async def query(
         self, account: Account, target: TargetBot, *, use_cache: bool = False
     ) -> BalanceResult:
@@ -73,30 +85,29 @@ class BalanceService:
                         client.send_message(target.username, target.balance_cmd),
                         self.pool.cfg.reply_timeout,
                     )
-                    observed = False
 
-                    def _matched(msg) -> bool:
-                        nonlocal observed
-                        text = getattr(msg, "text", "") or ""
-                        if text:
-                            observed = True
-                        return parse_balance_text(text, target) is not None
+                observed = False
 
-                    reply = await wait_reply(
-                        client,
-                        target.username,
-                        sent.id,
-                        _matched,
-                        target.balance_timeout,
-                        rpc_timeout=self.pool.cfg.reply_timeout,
-                    )
+                def _matched(msg) -> bool:
+                    nonlocal observed
+                    text = getattr(msg, "text", "") or ""
+                    if text:
+                        observed = True
+                    return parse_balance_text(text, target) is not None
+
+                reply = await wait_reply(
+                    client,
+                    target.username,
+                    sent.id,
+                    _matched,
+                    target.balance_timeout,
+                    rpc_timeout=self.pool.cfg.reply_timeout,
+                    rpc_slot=self.pool.rpc_slot,
+                )
                 if reply is not None:
                     val = parse_balance_text(getattr(reply, "text", ""), target)
                     if val is not None:
-                        if self.cache_ttl > 0:
-                            self._cache[cache_key] = (val, time.monotonic() + self.cache_ttl)
-                        if self.on_balance_updated:
-                            self.on_balance_updated(account.phone, target.key, val)
+                        self.set_cached(account.phone, target.key, val)
                         return BalanceResult(ok=True, value=val)
                 return BalanceResult(
                     ok=False,

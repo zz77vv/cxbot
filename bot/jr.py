@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import re
 import secrets
 import time
 import unicodedata
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -19,7 +21,7 @@ from telethon.tl.types import KeyboardButtonCallback
 
 from .balance import BalanceService
 from .config import Config
-from .db import CachedResult, Database, make_cache_key
+from .db import BEIJING_TZ, CachedResult, Database, beijing_date, make_cache_key
 from .ocr import OCRError, OCRService, extract_captcha_candidates
 from .targets import (
     JR,
@@ -60,8 +62,25 @@ _COOLDOWN_RE = re.compile(r"查询过于频繁[，,]\s*请\s*(\d{1,6})\s*秒后�
 ACCOUNT_WAIT_TIMEOUT = 180.0
 MEMBERSHIP_RECHECK_INTERVAL = 86400.0
 MANUAL_VERIFY_MAX_ATTEMPTS = 3
+EMPTY_CACHE_SENTINEL = "__JR_EMPTY__"
+JR_PREVERIFY_PROBE = "110101199001011234"
 
 ProgressCallback = Callable[[str], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class PreverifyResult:
+    status: str  # passed | already_ok | skipped | cooldown | unavailable | failed | rate_limited
+    reason: str = ""
+
+
+def seconds_until_next_preverify(now: float | None = None, rng: random.Random | None = None) -> float:
+    """计算到下一个北京时间 00:05~00:35 随机预验证窗口的等待秒数。"""
+    cur_ts = time.time() if now is None else now
+    cur_dt = datetime.fromtimestamp(cur_ts, BEIJING_TZ)
+    next_midnight = (cur_dt + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+    jitter = (rng or random).uniform(0, 1800)
+    return max(60.0, (next_midnight.timestamp() + jitter) - cur_ts)
 
 
 @dataclass(frozen=True)
@@ -181,6 +200,35 @@ def normalize_full_text(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _has_functional_buttons(msg) -> bool:
+    return bool(
+        find_buy_button(msg)
+        or find_next_page_button(msg)
+        or find_button(msg, JR_EXPORT_KEYWORDS)
+    )
+
+
+def _entity_languages(msg) -> list[str]:
+    langs: list[str] = []
+    for ent in getattr(msg, "entities", None) or []:
+        lang = getattr(ent, "language", None)
+        if isinstance(lang, str) and lang.strip():
+            langs.append(lang.strip())
+    return langs
+
+
+def _strip_code_fence(text: str) -> str:
+    stripped = (text or "").strip()
+    if not stripped.startswith("```"):
+        return stripped
+    lines = stripped.splitlines()
+    if lines and lines[0].startswith("```"):
+        lines = lines[1:]
+    if lines and lines[-1].strip() == "```":
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
 def classify_message(msg) -> str:
     if parse_cooldown_seconds(msg) is not None:
         return "cooldown"
@@ -193,8 +241,6 @@ def classify_message(msg) -> str:
     text = getattr(msg, "text", "") or ""
     if any(k in text for k in ("积分不足", "余额不足", "查询失败")):
         return "failed"
-    if any(k in text for k in ("未查询到", "未找到", "无查询结果")):
-        return "result"
     if (
         find_buy_button(msg)
         or parse_page_info(msg)
@@ -203,26 +249,38 @@ def classify_message(msg) -> str:
         or parse_header(msg)
     ):
         return "result"
+    raw_text = getattr(msg, "raw_text", None) or ""
+    candidates = [text, raw_text, *_entity_languages(msg)]
+    empty_keywords = ("未找到相关信息", "未查询到", "未找到", "无查询结果")
+    if any(k in item for item in candidates for k in empty_keywords):
+        return "empty"
     return "unknown"
 
 
-def is_basic_info_only(msg, query: str) -> bool:
-    if any(getattr(msg, attr, None) for attr in ("buttons", "media", "document", "file")):
-        return False
-    q = query.strip().upper()
-    if not re.fullmatch(r"[0-9]{17}[0-9X]", q):
-        return False
-    labels = ("证件", "出生", "性别", "生日", "年龄", "生肖")
-    lines = [ln for ln in (getattr(msg, "text", "") or "").splitlines() if ln.strip()]
+def _match_kv_lines(text: str, labels: tuple[str, ...], first_expected: str) -> bool:
+    lines = [ln for ln in _strip_code_fence(text).splitlines() if ln.strip()]
     if len(lines) != len(labels):
         return False
-    for expected, line in zip(labels, lines):
+    for idx, (expected, line) in enumerate(zip(labels, lines)):
         name, sep, val = line.replace("：", ":").partition(":")
         if not sep or name.strip() != expected or ":" in val:
             return False
-        if expected == "证件" and val.strip().upper() != q:
+        if idx == 0 and val.strip().upper() != first_expected:
             return False
     return True
+
+
+def is_basic_info_only(msg, query: str) -> bool:
+    """识别巨人仅返回身份证基础信息或手机号归属地信息（允许存在广告跳转 URL 按钮）。"""
+    if any(getattr(msg, attr, None) for attr in ("media", "document", "file")) or _has_functional_buttons(msg):
+        return False
+    text = getattr(msg, "raw_text", None) or getattr(msg, "text", "") or ""
+    q = query.strip().upper()
+    if re.fullmatch(r"[0-9]{17}[0-9X]", q):
+        return _match_kv_lines(text, ("证件", "出生", "性别", "生日", "年龄", "生肖"), q)
+    if re.fullmatch(r"1[3-9][0-9]{9}", q):
+        return _match_kv_lines(text, ("手机号", "归属地", "运营商"), q)
+    return False
 
 
 def safe_filename(msg, default_prefix: str = "巨人导出") -> str:
@@ -265,6 +323,14 @@ class ManualVerifyManager:
             return
         fut.set_result(idx)
         await query.answer("已收到选择，正在提交…")
+
+    def cancel_all(self) -> int:
+        count = 0
+        for fut, _ in tuple(self._pending.values()):
+            if not fut.done():
+                fut.cancel()
+                count += 1
+        return count
 
     async def ask_admin(
         self,
@@ -325,6 +391,7 @@ class JRService:
         self.ocr = ocr
         self.manual_verify = manual_verify
         self._query_locks = KeyedLocks()
+        self.preverify_lock = asyncio.Lock()
 
     async def _save_text_file(self, text: str) -> Path:
         self.cfg.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -350,7 +417,9 @@ class JRService:
             raise FileNotFoundError("下载结果文件失败")
         return actual, name
 
-    async def _pick_account(self, on_progress: ProgressCallback | None) -> tuple[Account | None, str, bool]:
+    async def _pick_account(
+        self, on_progress: ProgressCallback | None, *, exclude_phones: set[str] | None = None
+    ) -> tuple[Account | None, str, bool]:
         """按积分降序选号；返回 (account, error_reason, fatal_batch)。"""
         deadline = time.monotonic() + ACCOUNT_WAIT_TIMEOUT
         while True:
@@ -362,19 +431,23 @@ class JRService:
                 return None, "尚未登录任何协议号，请先使用 /login 登录。", True
 
             meta_map = await self.db.all_account_meta()
+            usage_map = await self.db.all_jr_daily_usage()
             now = time.time()
             candidates: list[Account] = []
             earliest_retry = 0.0
             reasons: set[str] = set()
 
             for acc in accounts:
+                if exclude_phones and acc.phone in exclude_phones:
+                    reasons.add("积分不足")
+                    continue
                 if acc.state != AccountState.ONLINE:
                     reasons.add("离线/未授权")
                     continue
                 meta = meta_map.get(acc.phone, {})
                 membership = meta.get("jr_membership", "unknown")
                 if membership != "member":
-                    used = await self.db.get_jr_daily_usage(acc.phone)
+                    used = usage_map.get(acc.phone, 0)
                     if used >= JR_FREE_DAILY_LIMIT:
                         reasons.add("免费号今日额度已满")
                         continue
@@ -416,6 +489,7 @@ class JRService:
             return None, f"暂无可用协议号（{detail}）。", fatal
 
     async def _resubmit_after_verify(self, client, account: Account, original_query: str):
+        await self.db.set_jr_preverify_date(account.phone)
         meta = await self.db.get_account_meta(account.phone)
         if meta["jr_membership"] != "member":
             await self.db.set_jr_cooldown(account.phone, time.time() + JR_FREE_COOLDOWN_SECONDS)
@@ -423,14 +497,14 @@ class JRService:
             sent = await asyncio.wait_for(
                 client.send_message(JR.username, original_query), self.cfg.reply_timeout
             )
-            reply = await wait_reply(
-                client,
-                JR.username,
-                sent.id,
-                lambda m: not is_pending_message(m),
-                self.cfg.reply_timeout,
-                rpc_timeout=self.cfg.reply_timeout,
-            )
+        reply = await wait_reply(
+            client,
+            JR.username,
+            sent.id,
+            lambda m: not is_pending_message(m),
+            self.cfg.reply_timeout,
+            rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+        )
         return reply, sent.id
 
     async def _solve_verification(
@@ -458,7 +532,9 @@ class JRService:
                 stage1_clicked = True
                 async with self.pool.rpc_slot():
                     cb = await asyncio.wait_for(msg.click(chosen.row, chosen.col), self.cfg.reply_timeout)
-                    passed = "验证通过" in (getattr(cb, "message", "") or "")
+                passed = "验证通过" in (getattr(cb, "message", "") or "")
+                reply = None
+                if not passed:
                     reply = await wait_reply(
                         client,
                         JR.username,
@@ -467,9 +543,9 @@ class JRService:
                         self.cfg.reply_timeout,
                         original=msg,
                         old_sig=old_sig,
-                        rpc_timeout=self.cfg.reply_timeout,
+                        rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                     )
-                passed = passed or bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
+                    passed = bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
                 if passed:
                     return await self._resubmit_after_verify(client, account, original_query)
                 if reply is None:
@@ -538,20 +614,20 @@ class JRService:
 
             async with self.pool.rpc_slot():
                 cb = await asyncio.wait_for(msg.click(chosen.row, chosen.col), self.cfg.reply_timeout)
-                passed = "验证通过" in (getattr(cb, "message", "") or "")
-                reply = None
-                if not passed:
-                    reply = await wait_reply(
-                        client,
-                        JR.username,
-                        msg.id,
-                        lambda m: not is_pending_message(m),
-                        self.cfg.reply_timeout,
-                        original=msg,
-                        old_sig=old_sig,
-                        rpc_timeout=self.cfg.reply_timeout,
-                    )
-                    passed = bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
+            passed = "验证通过" in (getattr(cb, "message", "") or "")
+            reply = None
+            if not passed:
+                reply = await wait_reply(
+                    client,
+                    JR.username,
+                    msg.id,
+                    lambda m: not is_pending_message(m),
+                    self.cfg.reply_timeout,
+                    original=msg,
+                    old_sig=old_sig,
+                    rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+                )
+                passed = bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
 
             if passed:
                 return await self._resubmit_after_verify(client, account, original_query)
@@ -601,15 +677,14 @@ class JRService:
                 return True
             return bool(getattr(m, "document", None) or (getattr(m, "file", None) and getattr(m, "media", None)))
 
-        async with self.pool.rpc_slot():
-            cand = await wait_reply(
-                client,
-                JR.username,
-                baseline,
-                _export_reply,
-                self.cfg.export_timeout,
-                rpc_timeout=self.cfg.reply_timeout,
-            )
+        cand = await wait_reply(
+            client,
+            JR.username,
+            baseline,
+            _export_reply,
+            self.cfg.export_timeout,
+            rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+        )
         if cand is None:
             return None, "unknown"
         if any(k in (getattr(cand, "text", "") or "") for k in JR_FREE_EXPORT_KEYWORDS):
@@ -676,16 +751,16 @@ class JRService:
             try:
                 async with self.pool.rpc_slot():
                     await asyncio.wait_for(current.click(r, c), self.cfg.reply_timeout)
-                    changed = await wait_reply(
-                        client,
-                        JR.username,
-                        current.id,
-                        lambda m: not is_pending_message(m),
-                        JR_PAGE_TIMEOUT,
-                        original=current,
-                        old_sig=old_sig,
-                        rpc_timeout=self.cfg.reply_timeout,
-                    )
+                changed = await wait_reply(
+                    client,
+                    JR.username,
+                    current.id,
+                    lambda m: not is_pending_message(m),
+                    JR_PAGE_TIMEOUT,
+                    original=current,
+                    old_sig=old_sig,
+                    rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+                )
             except TimeoutError:
                 changed = None
 
@@ -720,15 +795,18 @@ class JRService:
                             file_name=cached.file_name or "巨人查询结果.txt",
                             from_cache=True,
                         )
+                elif cached.text == EMPTY_CACHE_SENTINEL:
+                    return JRResult(ok=True, kind="empty", text="查询空", from_cache=True)
                 elif cached.text:
                     return JRResult(ok=True, kind="text", text=cached.text, from_cache=True)
 
             # 2. 选号并执行（有界换号重试，避免死循环）
             max_attempts = max(len(self.pool.accounts) * 2, 5)
+            excluded_phones: set[str] = set()
             for _ in range(max_attempts):
                 if on_progress:
                     await on_progress("🔎 正在选择可用协议号…")
-                account, err, fatal = await self._pick_account(on_progress)
+                account, err, fatal = await self._pick_account(on_progress, exclude_phones=excluded_phones)
                 if account is None:
                     return JRResult(ok=False, kind="error", reason=err, fatal_batch=fatal)
 
@@ -746,15 +824,15 @@ class JRService:
                             sent = await asyncio.wait_for(
                                 client.send_message(JR.username, text), self.cfg.reply_timeout
                             )
-                            after_id = sent.id
-                            reply = await wait_reply(
-                                client,
-                                JR.username,
-                                after_id,
-                                lambda m: not is_pending_message(m),
-                                self.cfg.reply_timeout,
-                                rpc_timeout=self.cfg.reply_timeout,
-                            )
+                        after_id = sent.id
+                        reply = await wait_reply(
+                            client,
+                            JR.username,
+                            after_id,
+                            lambda m: not is_pending_message(m),
+                            self.cfg.reply_timeout,
+                            rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+                        )
 
                         if reply is None:
                             return JRResult(ok=False, kind="error", reason="等待巨人回复超时，请稍后再试。")
@@ -785,12 +863,28 @@ class JRService:
                             continue
 
                         if kind == "failed":
+                            reply_text = getattr(reply, "text", "") or ""
+                            if "积分不足" in reply_text or "余额不足" in reply_text:
+                                if hasattr(self.balances, "set_cached"):
+                                    self.balances.set_cached(account.phone, JR.key, 0)
+                                else:
+                                    self.balances.invalidate(account.phone, JR.key)
+                                excluded_phones.add(account.phone)
+                                if on_progress:
+                                    await on_progress(f"⚠️ 尾号 {account.phone[-4:]} 积分不足，自动切换其他协议号…")
+                                continue
                             self.balances.invalidate(account.phone, JR.key)
                             return JRResult(ok=False, kind="error", reason="巨人返回查询失败或积分不足。")
 
+                        if kind == "empty" or (kind != "result" and is_basic_info_only(reply, text)):
+                            await self.db.set_cache(
+                                cache_key,
+                                CachedResult("text", text=EMPTY_CACHE_SENTINEL),
+                                self.cfg.result_cache_ttl,
+                            )
+                            return JRResult(ok=True, kind="empty", text="查询空")
+
                         if kind != "result":
-                            if is_basic_info_only(reply, text):
-                                return JRResult(ok=True, kind="empty", text="查询空")
                             return JRResult(ok=False, kind="error", reason="无法识别巨人回复内容，请稍后重试。")
 
                         # 3. 付费购买确认
@@ -801,16 +895,16 @@ class JRService:
                             old_sig = msg_signature(reply)
                             async with self.pool.rpc_slot():
                                 await asyncio.wait_for(reply.click(buy[0], buy[1]), self.cfg.reply_timeout)
-                                reply = await wait_reply(
-                                    client,
-                                    JR.username,
-                                    reply.id,
-                                    lambda m: not is_pending_message(m),
-                                    JR_PAGE_TIMEOUT,
-                                    original=reply,
-                                    old_sig=old_sig,
-                                    rpc_timeout=self.cfg.reply_timeout,
-                                )
+                            reply = await wait_reply(
+                                client,
+                                JR.username,
+                                reply.id,
+                                lambda m: not is_pending_message(m),
+                                JR_PAGE_TIMEOUT,
+                                original=reply,
+                                old_sig=old_sig,
+                                rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+                            )
                             if reply is None or classify_message(reply) != "result" or find_buy_button(reply):
                                 return JRResult(ok=False, kind="error", reason="购买后未收到确认结果，请核对上游记录。")
 
@@ -886,3 +980,146 @@ class JRService:
                     return JRResult(ok=False, kind="error", reason=f"查询发生异常（{type(exc).__name__}）。")
 
             return JRResult(ok=False, kind="error", reason="多次尝试换号仍未成功，请稍后再试。")
+
+    async def preverify_account(self, account: Account, *, force: bool = False) -> PreverifyResult:
+        """对单个协议号执行纯自动 OCR 预过巨人安全验证（不弹私聊、通过即停手不重发查询）。"""
+        today = beijing_date()
+        meta = await self.db.get_account_meta(account.phone)
+        if not force and meta.get("jr_preverify_date") == today:
+            return PreverifyResult("skipped", "今日已预验")
+        if account.flood_until > time.time():
+            return PreverifyResult("unavailable", "电报限流冷却中")
+        if float(meta.get("jr_cooldown_until") or 0.0) > time.time():
+            return PreverifyResult("cooldown", "巨人查询冷却中")
+
+        try:
+            async with self.pool.hold_account(account, wait=False) as client:
+                async with self.pool.rpc_slot():
+                    sent = await asyncio.wait_for(
+                        client.send_message(JR.username, JR_PREVERIFY_PROBE),
+                        self.cfg.reply_timeout,
+                    )
+                reply = await wait_reply(
+                    client,
+                    JR.username,
+                    sent.id,
+                    lambda m: not is_pending_message(m),
+                    self.cfg.reply_timeout,
+                    rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+                )
+                if reply is None:
+                    return PreverifyResult("failed", "等待回复超时")
+
+                cd = parse_cooldown_seconds(reply)
+                if cd is not None:
+                    await self.db.set_jr_cooldown(account.phone, time.time() + cd, force_free=True)
+                    return PreverifyResult("cooldown", f"巨人冷却({cd}s)")
+
+                if classify_message(reply) != "manual":
+                    if meta.get("jr_membership") != "member":
+                        await self.db.set_jr_cooldown(account.phone, time.time() + JR_FREE_COOLDOWN_SECONDS)
+                    await self.db.set_jr_preverify_date(account.phone, today)
+                    return PreverifyResult("already_ok", "当前免验")
+
+                msg = reply
+                for attempt in range(1, OCR_MAX_ATTEMPTS + 1):
+                    cands = extract_captcha_candidates(msg)
+                    if not cands or not getattr(msg, "media", None):
+                        return PreverifyResult("failed", "验证码按钮异常")
+                    async with self.pool.rpc_slot():
+                        img_bytes = await asyncio.wait_for(
+                            client.download_media(msg, file=bytes), self.cfg.reply_timeout
+                        )
+                    if not isinstance(img_bytes, bytes) or not img_bytes:
+                        return PreverifyResult("failed", "下载验证码失败")
+                    try:
+                        btn_idx, _, _ = await self.ocr.recognize_captcha(
+                            img_bytes, [c.normalized for c in cands]
+                        )
+                    except OCRError as exc:
+                        return PreverifyResult("failed", f"OCR未识别({exc.code})")
+
+                    chosen = cands[btn_idx]
+                    old_sig = msg_signature(msg)
+                    async with self.pool.rpc_slot():
+                        cb = await asyncio.wait_for(
+                            msg.click(chosen.row, chosen.col), self.cfg.reply_timeout
+                        )
+                    passed = "验证通过" in (getattr(cb, "message", "") or "")
+                    next_msg = None
+                    if not passed:
+                        next_msg = await wait_reply(
+                            client,
+                            JR.username,
+                            msg.id,
+                            lambda m: not is_pending_message(m),
+                            self.cfg.reply_timeout,
+                            original=msg,
+                            old_sig=old_sig,
+                            rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+                        )
+                        passed = bool(next_msg and "验证通过" in (getattr(next_msg, "text", "") or ""))
+                    if passed:
+                        # 验证通过即止步，不重发探测词，避免白扣额度或积分
+                        await self.db.set_jr_preverify_date(account.phone, today)
+                        return PreverifyResult("passed", "自动OCR通过")
+                    if next_msg is not None and classify_message(next_msg) == "manual":
+                        msg = next_msg
+                        continue
+                    return PreverifyResult("failed", f"第{attempt}轮验证未通过")
+
+                return PreverifyResult("failed", "多次OCR未通过")
+        except AccountUnavailable:
+            return PreverifyResult("unavailable", "账号不可用或忙碌")
+        except FloodWaitError as exc:
+            return PreverifyResult("rate_limited", f"触发限流({exc.seconds}s)")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("巨人预验证异常 phone=%s", account.phone, exc_info=exc)
+            return PreverifyResult("failed", f"异常({type(exc).__name__})")
+
+    async def preverify_all(
+        self,
+        *,
+        force: bool = False,
+        on_progress: ProgressCallback | None = None,
+        stagger: bool = False,
+    ) -> list[tuple[str, PreverifyResult]]:
+        """批量预过所有账号巨人安全验证。"""
+        async with self.preverify_lock:
+            accounts = tuple(self.pool.accounts.values())
+            results: list[tuple[str, PreverifyResult]] = []
+            for idx, acc in enumerate(accounts, 1):
+                if self.pool.stopping:
+                    break
+                if on_progress:
+                    await on_progress(f"🔐 正在预验证 [{idx}/{len(accounts)}] 尾号 {acc.phone[-4:]}…")
+                res = await self.preverify_account(acc, force=force)
+                results.append((acc.phone, res))
+                if res.status == "rate_limited":
+                    break
+                if idx < len(accounts) and res.status not in ("skipped", "unavailable", "cooldown"):
+                    delay = random.uniform(3.0, 10.0) if stagger else random.uniform(1.0, 2.0)
+                    await asyncio.sleep(delay)
+            return results
+
+    async def preverify_loop(self) -> None:
+        """每天北京时间 00:05~00:35 自动错峰预过巨人验证。"""
+        while not self.pool.stopping:
+            try:
+                delay = seconds_until_next_preverify()
+                log.info("巨人每日自动预验证已调度，约 %.1f 分钟后执行", delay / 60.0)
+                await asyncio.sleep(delay)
+                if self.pool.stopping:
+                    break
+                results = await self.preverify_all(force=False, stagger=True)
+                passed = sum(1 for _, r in results if r.status == "passed")
+                ok = sum(1 for _, r in results if r.status == "already_ok")
+                failed = sum(1 for _, r in results if r.status == "failed")
+                log.info("巨人每日自动预验证完成：通过 %d，免验 %d，失败 %d，总计 %d", passed, ok, failed, len(results))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error("巨人每日自动预验证循环异常", exc_info=exc)
+                await asyncio.sleep(300)

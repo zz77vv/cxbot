@@ -9,7 +9,7 @@ from bot.checkin import CheckinService
 from bot.config import Config
 from bot.db import Database
 from bot.login import LoginService
-from bot.targets import JR, ZHONGHY
+from bot.targets import JR, TargetBot
 from bot.userbots import Account, AccountState, UserbotPool
 
 
@@ -72,12 +72,21 @@ async def test_checkin_button_chain_and_24h_skip(tmp_path):
         acc = Account("10001", tmp_path / "1.session", client, AccountState.ONLINE)
         pool.accounts["10001"] = acc
 
+        target = TargetBot(
+            name="测试目标",
+            username="@testcheckinbot",
+            checkin_cmd="/start",
+            balance_cmd="/start",
+            balance_pattern=r"金币[:：]\s*(\d+)",
+            checkin_buttons=("获得金币", "签到"),
+            checkin_success_keywords=("签到成功", "获得"),
+        )
         ck = CheckinService(pool, db)
-        r1 = await ck.run_one(acc, ZHONGHY)
+        r1 = await ck.run_one(acc, target)
         assert r1.status == "success"
 
         # 24 小时内再次签到应跳过
-        r2 = await ck.run_one(acc, ZHONGHY)
+        r2 = await ck.run_one(acc, target)
         assert r2.status == "skipped"
     finally:
         await db.close()

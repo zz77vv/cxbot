@@ -22,6 +22,7 @@ from .userbots import (
 
 log = logging.getLogger(__name__)
 MANUAL_TIMEOUT = 240.0
+CHECKIN_RETRY_COOLDOWN = 1800
 
 
 @dataclass(frozen=True)
@@ -40,9 +41,10 @@ class CheckinService:
 
     async def _perform(self, client, target: TargetBot) -> CheckinResult:
         rpc_timeout = self.pool.cfg.reply_timeout
-        sent = await asyncio.wait_for(
-            client.send_message(target.username, target.checkin_cmd), rpc_timeout
-        )
+        async with self.pool.rpc_slot():
+            sent = await asyncio.wait_for(
+                client.send_message(target.username, target.checkin_cmd), rpc_timeout
+            )
         last_msg = None
         old_sig = None
 
@@ -56,13 +58,15 @@ class CheckinService:
                 original=last_msg,
                 old_sig=old_sig,
                 rpc_timeout=rpc_timeout,
+                rpc_slot=self.pool.rpc_slot,
             )
             if msg is None:
                 return CheckinResult("failed", f"未找到按钮[{label}]")
             r, c, _ = find_button(msg, (label,))
             old_sig = msg_signature(msg)
             last_msg = msg
-            await asyncio.wait_for(msg.click(r, c), rpc_timeout)
+            async with self.pool.rpc_slot():
+                await asyncio.wait_for(msg.click(r, c), rpc_timeout)
 
         def _confirmed(m) -> bool:
             text = getattr(m, "text", "") or ""
@@ -81,6 +85,7 @@ class CheckinService:
             original=last_msg,
             old_sig=old_sig,
             rpc_timeout=rpc_timeout,
+            rpc_slot=self.pool.rpc_slot,
         )
         if reply is not None:
             return CheckinResult("success", "已签到成功")
@@ -89,36 +94,37 @@ class CheckinService:
     async def run_one(self, account: Account, target: TargetBot) -> CheckinResult:
         try:
             async with self.pool.hold_account(account) as client:
-                # 24 小时检查放在账号锁内，杜绝定时调度与 /qd 并发撞车双签
+                # 24 小时检查放在账号锁内，杜绝定时调度与 /qd 并发撞车双签；失败/超时允许手动补签
                 now = time.time()
                 row = await self.db.init_checkin(
                     account.phone, target.key, now + self.rng.uniform(0, CHECKIN_MIN_INTERVAL)
                 )
-                last = max(row["last_attempt_at"], row["last_success_at"])
+                last = row["last_success_at"]
                 if last and now < last + CHECKIN_MIN_INTERVAL:
-                    return CheckinResult("skipped", "24小时内已尝试")
+                    return CheckinResult("skipped", "24小时内已签到")
 
-                async with self.pool.rpc_slot():
-                    try:
-                        res = await self._perform(client, target)
-                    except FloodWaitError as exc:
-                        await self.pool.mark_flood_wait(account, exc.seconds)
-                        res = CheckinResult("rate_limited", f"限流({exc.seconds}s)")
-                    except TimeoutError:
-                        res = CheckinResult("timeout", "通信超时")
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        log.warning("签到异常 phone=%s target=%s", account.phone, target.name, exc_info=exc)
-                        res = CheckinResult("failed", type(exc).__name__)
+                try:
+                    res = await self._perform(client, target)
+                except FloodWaitError as exc:
+                    await self.pool.mark_flood_wait(account, exc.seconds)
+                    res = CheckinResult("rate_limited", f"限流({exc.seconds}s)")
+                except TimeoutError:
+                    res = CheckinResult("timeout", "通信超时")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("签到异常 phone=%s target=%s", account.phone, target.name, exc_info=exc)
+                    res = CheckinResult("failed", type(exc).__name__)
         except AccountUnavailable:
             return CheckinResult("unavailable", "账号不可用")
 
         finished = time.time()
-        next_at = max(
-            finished + CHECKIN_MIN_INTERVAL + self.rng.uniform(0, CHECKIN_JITTER_MAX),
-            account.flood_until,
+        delay_next = (
+            CHECKIN_MIN_INTERVAL + self.rng.uniform(0, CHECKIN_JITTER_MAX)
+            if res.status == "success"
+            else CHECKIN_RETRY_COOLDOWN
         )
+        next_at = max(finished + delay_next, account.flood_until)
         await self.db.record_checkin(
             account.phone,
             target.key,
@@ -162,7 +168,7 @@ class CheckinService:
                     await asyncio.sleep(wait_s)
                 elif res.status == "skipped":
                     latest = await self.db.get_checkin(account.phone, target.key)
-                    last = max(latest["last_attempt_at"], latest["last_success_at"]) if latest else 0.0
+                    last = latest["last_success_at"] if latest else 0.0
                     remain = (last + CHECKIN_MIN_INTERVAL) - time.time()
                     await asyncio.sleep(max(60.0, min(3600.0, remain)))
             except asyncio.CancelledError:
