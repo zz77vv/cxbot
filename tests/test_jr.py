@@ -1,14 +1,16 @@
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+
+import bot.jr as jr_mod
 
 from telethon.tl.types import KeyboardButtonCallback, KeyboardButtonUrl, MessageEntityPre
 
 from bot.balance import BalanceResult
 from bot.config import Config
 from bot.db import Database
-from bot.jr import JRService, ManualVerifyManager
+from bot.jr import JRService
 from bot.ocr import OCRError
 from bot.userbots import Account, AccountState, UserbotPool
 
@@ -23,7 +25,7 @@ def _make_cfg(tmp_path: Path) -> Config:
         sessions_dir=tmp_path / "sessions",
         log_file=tmp_path / "bot.log",
         cache_dir=tmp_path / "cache",
-        max_concurrency=1,  # 设为 1 专门验证人工验证不阻塞全局 RPC 信号量
+        max_concurrency=1,  # 设为 1 验证全局 RPC 信号量只在 RPC 调用期间占用
         reply_timeout=5.0,
         export_timeout=5.0,
     )
@@ -81,8 +83,7 @@ async def test_jr_priority_export_marks_member_and_caches(tmp_path):
             invalidate=lambda *a, **kw: None,
         )
         ocr = SimpleNamespace(recognize_captcha=AsyncMock())
-        manual = ManualVerifyManager(cfg)
-        jr = JRService(cfg, db, pool, balances, ocr, manual)
+        jr = JRService(cfg, db, pool, balances, ocr)
 
         res = await jr.query("test_member")
         assert res.ok and res.kind == "file" and res.file_name == "export.txt"
@@ -124,7 +125,7 @@ async def test_jr_free_export_falls_back_to_pagination(tmp_path):
             query=AsyncMock(return_value=BalanceResult(ok=True, value=20)),
             invalidate=lambda *a, **kw: None,
         )
-        jr = JRService(cfg, db, pool, balances, SimpleNamespace(), ManualVerifyManager(cfg))
+        jr = JRService(cfg, db, pool, balances, SimpleNamespace())
 
         res = await jr.query("test_free_pages")
         assert res.ok and res.kind == "file"
@@ -135,52 +136,34 @@ async def test_jr_free_export_falls_back_to_pagination(tmp_path):
         await db.close()
 
 
-async def test_jr_manual_verify_fallback_does_not_block_global_rpc_semaphore(tmp_path):
+async def test_jr_ocr_failure_auto_retries_without_manual_fallback(tmp_path):
+    """OCR 失败不再弹人工，改为随机点选换图自动重试，最多 OCR_MAX_ATTEMPTS 轮后放弃。"""
     cfg = _make_cfg(tmp_path)  # max_concurrency = 1
     db = await Database(cfg.database).open()
     try:
         verify_msg = _msg(2, "安全验证，请点击下图", buttons=[[_btn("甲"), _btn("乙")]], media=object())
-        verify_msg.click = AsyncMock(return_value=SimpleNamespace(message="验证通过"))
-        final_msg = _msg(4, "🔍共1条信息\n验证后结果")
+        verify_msg.click = AsyncMock(return_value=SimpleNamespace(message=""))  # 点错
 
         client = SimpleNamespace(
             is_connected=lambda: True,
-            send_message=AsyncMock(side_effect=[_msg(1, "q", out=True), _msg(3, "q", out=True)]),
-            get_messages=AsyncMock(side_effect=[[verify_msg], [final_msg]]),
             download_media=AsyncMock(return_value=b"fake-img"),
         )
         pool = UserbotPool(cfg, db)
         pool.accounts["10003"] = Account("10003", tmp_path / "10003.session", client, AccountState.ONLINE)
-        balances = SimpleNamespace(
-            query=AsyncMock(return_value=BalanceResult(ok=True, value=30)),
-            invalidate=lambda *a, **kw: None,
-        )
         ocr = SimpleNamespace(recognize_captcha=AsyncMock(side_effect=OCRError("LowConfidence")))
+        jr = JRService(cfg, db, pool, SimpleNamespace(), ocr)
 
-        admin_waiting = asyncio.Event()
-        admin_release = asyncio.Event()
-        manual = ManualVerifyManager(cfg)
+        # 每轮点错后巨人换新图，3 轮后 wait_reply 超时返回 None → 放弃
+        m2 = _msg(3, "安全验证", buttons=[[_btn("甲"), _btn("乙")]], media=object())
+        m3 = _msg(4, "安全验证", buttons=[[_btn("甲"), _btn("乙")]], media=object())
+        with patch.object(jr_mod, "wait_reply", new=AsyncMock(side_effect=[m2, m3, None])):
+            reply, after_id = await jr._solve_verification(client, None, verify_msg, "need_verify", None)
 
-        async def _fake_ask(phone, image_bytes, labels, **kwargs):
-            admin_waiting.set()
-            await admin_release.wait()
-            return 1  # 选择"乙"
-
-        manual.ask_admin = _fake_ask
-        jr = JRService(cfg, db, pool, balances, ocr, manual)
-
-        task = asyncio.create_task(jr.query("need_verify"))
-        await asyncio.wait_for(admin_waiting.wait(), 3.0)
-
-        # 关键验证：即使 max_concurrency=1，人工验证等待期间全局 rpc_sem 必须是空闲的！
-        assert not pool.rpc_sem.locked()
-
-        admin_release.set()
-        res = await asyncio.wait_for(task, 5.0)
-        assert res.ok and res.kind == "text" and "验证后结果" in res.text
-        from bot.db import beijing_date
-        meta = await db.get_account_meta("10003")
-        assert meta["jr_preverify_date"] == beijing_date()
+        assert reply is None  # 3 轮未通过，放弃本轮
+        assert verify_msg.click.await_count == 1
+        assert m2.click.await_count == 1
+        assert m3.click.await_count == 1
+        assert ocr.recognize_captcha.await_count == 3
     finally:
         await db.close()
 
@@ -232,7 +215,7 @@ async def test_jr_three_empty_result_formats_with_pre_entity_and_url_buttons(tmp
             query=AsyncMock(return_value=BalanceResult(ok=True, value=50)),
             invalidate=lambda *a, **kw: None,
         )
-        jr = JRService(cfg, db, pool, balances, SimpleNamespace(), ManualVerifyManager(cfg))
+        jr = JRService(cfg, db, pool, balances, SimpleNamespace())
 
         r1 = await jr.query("532929200803051914")
         assert r1.ok and r1.kind == "empty" and r1.text == "查询空" and not r1.from_cache
@@ -270,7 +253,7 @@ async def test_jr_preverify_passes_ocr_without_resubmitting_and_skips_same_day(t
         pool.accounts["10001"] = acc
 
         ocr = SimpleNamespace(recognize_captcha=AsyncMock(return_value=(1, "乙", 0.95)))
-        jr = JRService(cfg, db, pool, SimpleNamespace(), ocr, ManualVerifyManager(cfg))
+        jr = JRService(cfg, db, pool, SimpleNamespace(), ocr)
 
         r1 = await jr.preverify_account(acc)
         assert r1.status == "passed"
@@ -309,16 +292,13 @@ async def test_jr_preverify_already_ok_and_ocr_failure_does_not_prompt_manual(tm
         pool.accounts["10001"] = a1
         pool.accounts["10002"] = a2
 
-        manual = ManualVerifyManager(cfg)
-        manual.ask_admin = AsyncMock()
         ocr = SimpleNamespace(recognize_captcha=AsyncMock(side_effect=OCRError("LowConfidence")))
-        jr = JRService(cfg, db, pool, SimpleNamespace(), ocr, manual)
+        jr = JRService(cfg, db, pool, SimpleNamespace(), ocr)
 
         r1 = await jr.preverify_account(a1)
         r2 = await jr.preverify_account(a2)
         assert r1.status == "already_ok"
         assert r2.status == "failed"
-        manual.ask_admin.assert_not_called()
     finally:
         await db.close()
 

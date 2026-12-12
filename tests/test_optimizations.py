@@ -16,7 +16,7 @@ from bot.checkin import CheckinService
 from bot.config import Config
 from bot.db import Database
 from bot.hw import HWService
-from bot.jr import JRService, ManualVerifyManager
+from bot.jr import JRService
 from bot.ocr import OCRError, recognize_duplicate_char_sync
 from bot.targets import JR
 from bot.userbots import Account, AccountState, UserbotPool, wait_reply
@@ -102,7 +102,7 @@ async def test_wait_reply_retries_transient_connection_error():
     assert client.get_messages.await_count == 2
 
 
-async def test_manual_verify_retries_when_wrong_click_returns_new_captcha(tmp_path):
+async def test_auto_verify_retries_when_wrong_click_returns_new_captcha(tmp_path):
     cfg = _cfg(tmp_path)
     db = await Database(cfg.database).open()
     try:
@@ -124,19 +124,12 @@ async def test_manual_verify_retries_when_wrong_click_returns_new_captcha(tmp_pa
             query=AsyncMock(return_value=BalanceResult(ok=True, value=50)),
             invalidate=lambda *a, **kw: None,
         )
-        ocr = SimpleNamespace(recognize_captcha=AsyncMock(side_effect=OCRError("LowConfidence")))
-        manual = ManualVerifyManager(cfg)
-        attempts_seen = []
+        # 第 1 轮 OCR 读不出 → 随机点错 → 换新图；第 2 轮 OCR 读出"丙"点对
+        ocr = SimpleNamespace(recognize_captcha=AsyncMock(side_effect=[OCRError("LowConfidence"), (0, "丙", 0.95)]))
 
-        async def _ask(phone, img, labels, *, attempt=1, max_attempts=3, timeout=120.0):
-            attempts_seen.append((attempt, labels))
-            return 0  # 第一次点错甲，第二次点对丙
-
-        manual.ask_admin = _ask
-        jr = JRService(cfg, db, pool, balances, ocr, manual)
+        jr = JRService(cfg, db, pool, balances, ocr)
         res = await jr.query("verify_retry_case")
         assert res.ok and res.kind == "text" and "最终数据" in res.text
-        assert attempts_seen == [(1, ["甲", "乙"]), (2, ["丙", "丁"])]
     finally:
         await db.close()
 
@@ -162,7 +155,7 @@ async def test_jr_incomplete_pagination_marked_partial_and_not_cached(tmp_path):
             query=AsyncMock(return_value=BalanceResult(ok=True, value=10)),
             invalidate=lambda *a, **kw: None,
         )
-        jr = JRService(cfg, db, pool, balances, SimpleNamespace(), ManualVerifyManager(cfg))
+        jr = JRService(cfg, db, pool, balances, SimpleNamespace())
         res = await jr.query("stuck_pages")
         assert res.ok and res.kind == "file" and res.partial is True
         assert "部分结果" in Path(res.file_path).read_text(encoding="utf-8")
@@ -190,7 +183,7 @@ async def test_jr_skips_export_click_for_known_free_account(tmp_path):
             query=AsyncMock(return_value=BalanceResult(ok=True, value=10)),
             invalidate=lambda *a, **kw: None,
         )
-        jr = JRService(cfg, db, pool, balances, SimpleNamespace(), ManualVerifyManager(cfg))
+        jr = JRService(cfg, db, pool, balances, SimpleNamespace())
         res = await jr.query("known_free")
         assert res.ok and res.kind == "text" and "单页内容" in res.text
         # 关键断言：已知 free 号未点击导出按钮！
@@ -310,18 +303,6 @@ def test_ocr_adaptive_threshold_handles_lighter_glyphs():
 
     idx, ch, conf = recognize_duplicate_char_sync(buf.getvalue(), ["文", "字", "天", "地"], _Eng())
     assert idx == 1 and ch == "字" and conf == pytest.approx(0.8)
-
-
-async def test_manual_verify_cancel_all(tmp_path):
-    cfg = _cfg(tmp_path)
-    mgr = ManualVerifyManager(cfg)
-    loop = asyncio.get_running_loop()
-    fut1 = loop.create_future()
-    fut2 = loop.create_future()
-    mgr._pending["t1"] = (fut1, 2)
-    mgr._pending["t2"] = (fut2, 2)
-    assert mgr.cancel_all() == 2
-    assert fut1.cancelled() and fut2.cancelled()
 
 
 async def test_track_and_release_requests(tmp_path):
@@ -493,7 +474,7 @@ async def test_jr_preverify_sets_free_cooldown_and_force_free(tmp_path):
         pool.accounts["10001"] = acc1
         pool.accounts["10002"] = acc2
 
-        jr = JRService(cfg, db, pool, SimpleNamespace(), SimpleNamespace(), ManualVerifyManager(cfg))
+        jr = JRService(cfg, db, pool, SimpleNamespace(), SimpleNamespace())
         r1 = await jr.preverify_account(acc1)
         r2 = await jr.preverify_account(acc2)
         assert r1.status == "already_ok"
@@ -726,7 +707,7 @@ async def test_jr_auto_ocr_pass_skips_wait_reply_and_insufficient_switches_accou
         balances.set_cached("10002", JR.key, 10)
         ocr = SimpleNamespace(recognize_captcha=AsyncMock(return_value=(0, "甲", 0.96)))
 
-        jr = JRService(cfg, db, pool, balances, ocr, ManualVerifyManager(cfg))
+        jr = JRService(cfg, db, pool, balances, ocr)
         res = await jr.query("switch_on_insufficient")
         assert res.ok and "换号成功数据" in res.text
         # c1 的 get_messages 只被调用 2 次（收验证码 + 收重提后回复），说明验证通过后跳过了 wait_reply
@@ -772,13 +753,3 @@ async def test_checkin_failure_allows_manual_retry_without_24h_lock(tmp_path):
         assert r3.status == "skipped"
     finally:
         await db.close()
-
-
-async def test_app_close_cancels_pending_manual_verify_immediately(tmp_path):
-    from bot.app import BotApp
-
-    app = BotApp(_cfg(tmp_path))
-    fut = asyncio.get_running_loop().create_future()
-    app.manual_verify._pending["tok"] = (fut, 2)
-    await app.close()
-    assert fut.cancelled()

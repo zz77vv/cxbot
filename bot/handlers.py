@@ -13,7 +13,6 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
-    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -520,9 +519,6 @@ def register_handlers(application: Application, app) -> None:
         log.error("处理 Telegram 更新异常", exc_info=context.error)
 
     application.add_handler(MessageHandler(filters.ALL, admin_only), group=-1)
-    application.add_handler(
-        CallbackQueryHandler(app.manual_verify.handle_callback, pattern=r"^jrverify:[\w-]+:\d+$")
-    )
     application.add_handler(CommandHandler(["start", "help"], on_start_help))
     application.add_handler(CommandHandler("status", on_status, block=False))
     application.add_handler(CommandHandler(["release", "stop"], on_release, block=False))
@@ -532,7 +528,7 @@ def register_handlers(application: Application, app) -> None:
     application.add_handler(CommandHandler("jrpre", on_jrpre, block=False))
     application.add_handler(CommandHandler("login", on_login))
     application.add_handler(CommandHandler("cancel", on_cancel))
-    # block=False 确保 /jr 等待人工验证回调时不会被阻塞
+    # block=False 确保 /jr 全自动验证循环不会阻塞其它命令
     application.add_handler(MessageHandler(filters.TEXT & filters.Regex(JR_ROUTE_RE), on_jr, block=False))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_login_input))
     application.add_error_handler(on_error)

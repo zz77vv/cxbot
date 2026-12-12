@@ -1,4 +1,4 @@
-"""巨人 (@jrsgk) 查询全流程：缓存 → 选号/冷却 → 自动OCR+多轮人工验证 → 购买 → 导出优先+翻页降级。"""
+"""巨人 (@jrsgk) 查询全流程：缓存 → 选号/冷却 → 全自动OCR验证 → 购买 → 导出优先+翻页降级。"""
 from __future__ import annotations
 
 import asyncio
@@ -6,7 +6,6 @@ import logging
 import math
 import random
 import re
-import secrets
 import time
 import unicodedata
 import uuid
@@ -15,9 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telethon.errors import FloodWaitError
-from telethon.tl.types import KeyboardButtonCallback
 
 from .balance import BalanceService
 from .config import Config
@@ -61,7 +58,6 @@ _PAGE_LINE_RE = re.compile(r"^\s*[(（]?\s*" + JR_PAGE_RE.pattern + r"\s*[)）]?
 _COOLDOWN_RE = re.compile(r"查询过于频繁[，,]\s*请\s*(\d{1,6})\s*秒后再试")
 ACCOUNT_WAIT_TIMEOUT = 180.0
 MEMBERSHIP_RECHECK_INTERVAL = 86400.0
-MANUAL_VERIFY_MAX_ATTEMPTS = 3
 EMPTY_CACHE_SENTINEL = "__JR_EMPTY__"
 JR_PREVERIFY_PROBE = "110101199001011234"
 
@@ -290,88 +286,6 @@ def safe_filename(msg, default_prefix: str = "巨人导出") -> str:
     return cleaned or f"{default_prefix}_{msg.id}.txt"
 
 
-# ---------------- 人工验证回调管理器 ----------------
-
-class ManualVerifyManager:
-    """将图片验证码转发给管理员私聊点选（等待期间不占全局 RPC 信号量）。"""
-
-    def __init__(self, cfg: Config, bot=None):
-        self.cfg = cfg
-        self.bot = bot
-        self._pending: dict[str, tuple[asyncio.Future[int], int]] = {}
-
-    async def handle_callback(self, update, context) -> None:
-        query = update.callback_query
-        chat = update.effective_chat
-        user = update.effective_user
-        if not user or user.id != self.cfg.admin_id or not chat or chat.type != "private":
-            await query.answer("仅限管理员私聊操作。", show_alert=True)
-            return
-        parts = (query.data or "").split(":")
-        if len(parts) != 3 or parts[0] != "jrverify":
-            await query.answer("按钮格式无效。", show_alert=True)
-            return
-        token, raw_idx = parts[1], parts[2]
-        entry = self._pending.get(token)
-        if not entry or not raw_idx.isdigit():
-            await query.answer("验证已过期或已处理。", show_alert=True)
-            return
-        fut, count = entry
-        idx = int(raw_idx)
-        if fut.done() or not 0 <= idx < count:
-            await query.answer("选项已失效。", show_alert=True)
-            return
-        fut.set_result(idx)
-        await query.answer("已收到选择，正在提交…")
-
-    def cancel_all(self) -> int:
-        count = 0
-        for fut, _ in tuple(self._pending.values()):
-            if not fut.done():
-                fut.cancel()
-                count += 1
-        return count
-
-    async def ask_admin(
-        self,
-        phone: str,
-        image_bytes: bytes,
-        labels: list[str],
-        *,
-        attempt: int = 1,
-        max_attempts: int = MANUAL_VERIFY_MAX_ATTEMPTS,
-        timeout: float = 120.0,
-    ) -> int:
-        if self.bot is None:
-            raise RuntimeError("bot_not_ready")
-        token = secrets.token_urlsafe(12)
-        fut: asyncio.Future[int] = asyncio.get_running_loop().create_future()
-        self._pending[token] = (fut, len(labels))
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(label, callback_data=f"jrverify:{token}:{i}")]
-            for i, label in enumerate(labels)
-        ])
-        prefix = "自动识别未通过" if attempt == 1 else f"上次未通过，已刷新验证图（第 {attempt}/{max_attempts} 次）"
-        caption = f"🔐 巨人安全验证（协议号尾号 {phone[-4:]}）\n{prefix}，请按原图点击对应选项（限时 {int(timeout)} 秒）："
-        prompt = None
-        try:
-            prompt = await asyncio.wait_for(
-                self.bot.send_photo(self.cfg.admin_id, image_bytes, caption=caption, reply_markup=keyboard),
-                self.cfg.reply_timeout,
-            )
-            return await asyncio.wait_for(fut, timeout)
-        finally:
-            self._pending.pop(token, None)
-            if prompt is not None:
-                try:
-                    await asyncio.wait_for(prompt.delete(), 5)
-                except Exception:
-                    try:
-                        await asyncio.wait_for(prompt.edit_reply_markup(reply_markup=None), 3)
-                    except Exception:
-                        pass
-
-
 # ---------------- 巨人查询主服务 ----------------
 
 class JRService:
@@ -382,14 +296,12 @@ class JRService:
         pool: UserbotPool,
         balances: BalanceService,
         ocr: OCRService,
-        manual_verify: ManualVerifyManager,
     ):
         self.cfg = cfg
         self.db = db
         self.pool = pool
         self.balances = balances
         self.ocr = ocr
-        self.manual_verify = manual_verify
         self._query_locks = KeyedLocks()
         self.preverify_lock = asyncio.Lock()
 
@@ -510,11 +422,12 @@ class JRService:
     async def _solve_verification(
         self, client, account: Account, current_msg, original_query: str, on_progress: ProgressCallback | None
     ):
-        """先尝试自动 OCR（最多 3 次），失败后无缝转管理员私聊人工点选（支持点错刷新重选，最多 3 次）。"""
-        msg = current_msg
-        stage1_clicked = False
+        """全自动解巨人验证：OCR 出答案点答案、读不出随机点一个换新图，最多 OCR_MAX_ATTEMPTS 轮。
 
-        # 阶段 1：自动 OCR
+        点错/瞎点都会让巨人删旧图发新图，所以无需人工兜底；连续 N 轮未通过即放弃本轮查询。
+        """
+        msg = current_msg
+
         for attempt in range(1, OCR_MAX_ATTEMPTS + 1):
             cands = extract_captcha_candidates(msg)
             if not cands or not getattr(msg, "media", None):
@@ -526,10 +439,20 @@ class JRService:
                     )
                 if not isinstance(img_bytes, bytes) or not img_bytes:
                     break
-                btn_idx, _, _ = await self.ocr.recognize_captcha(img_bytes, [c.normalized for c in cands])
-                chosen = cands[btn_idx]
+                try:
+                    btn_idx, _, _ = await self.ocr.recognize_captcha(
+                        img_bytes, [c.normalized for c in cands]
+                    )
+                    chosen = cands[btn_idx]
+                except OCRError as exc:
+                    # OCR 读不出：随便点一个按钮，赌换新图（有 1/len(cands) 概率直接蒙对）
+                    log.info("自动 OCR 未识别 attempt=%d code=%s，随机点选换新图", attempt, exc.code)
+                    if on_progress:
+                        await on_progress(
+                            f"🔐 第 {attempt}/{OCR_MAX_ATTEMPTS} 次识别未通过，随机点选换新图重试…"
+                        )
+                    chosen = random.choice(cands)
                 old_sig = msg_signature(msg)
-                stage1_clicked = True
                 async with self.pool.rpc_slot():
                     cb = await asyncio.wait_for(msg.click(chosen.row, chosen.col), self.cfg.reply_timeout)
                 passed = "验证通过" in (getattr(cb, "message", "") or "")
@@ -552,91 +475,11 @@ class JRService:
                     break
                 if classify_message(reply) == "manual":
                     msg = reply
-                    stage1_clicked = False
                     continue
                 return reply, msg.id
-            except OCRError as exc:
-                log.info("自动 OCR 未通过 attempt=%d code=%s，准备回退人工验证", attempt, exc.code)
-                break
             except Exception as exc:
-                log.warning("自动验证过程异常，回退人工验证", exc_info=exc)
+                log.warning("自动验证过程异常 attempt=%d", attempt, exc_info=exc)
                 break
-
-        # 若阶段 1 已点击过但未拿到新验证消息，先拉取原消息确认是否仍有效，避免发过期旧图给管理员
-        if stage1_clicked:
-            try:
-                async with self.pool.rpc_slot():
-                    refreshed = await asyncio.wait_for(
-                        client.get_messages(JR.username, ids=msg.id), self.cfg.reply_timeout
-                    )
-                if not refreshed or classify_message(refreshed) != "manual":
-                    return None, msg.id
-                msg = refreshed
-            except Exception:
-                return None, msg.id
-
-        # 阶段 2：管理员私聊人工点选（不占全局 rpc_sem；点错刷新新图时自动继续下一轮，最多 3 次）
-        for manual_attempt in range(1, MANUAL_VERIFY_MAX_ATTEMPTS + 1):
-            cands = [
-                c
-                for c in extract_captcha_candidates(msg)
-                if isinstance(msg.buttons[c.row][c.col].button, KeyboardButtonCallback)
-                and not getattr(msg.buttons[c.row][c.col].button, "requires_password", False)
-            ]
-            if not cands or not getattr(msg, "media", None):
-                return None, msg.id
-
-            if on_progress:
-                if manual_attempt == 1:
-                    await on_progress("🔐 自动识别未通过，已发送验证码图片到私聊，请在 2 分钟内点击选择…")
-                else:
-                    await on_progress(
-                        f"🔐 上次未通过，巨人已发新验证图，请到私聊重新点击（第 {manual_attempt}/{MANUAL_VERIFY_MAX_ATTEMPTS} 次）…"
-                    )
-
-            async with self.pool.rpc_slot():
-                img_bytes = await asyncio.wait_for(
-                    client.download_media(msg, file=bytes), self.cfg.reply_timeout
-                )
-            if not img_bytes:
-                return None, msg.id
-
-            old_sig = msg_signature(msg)
-            # 注意：此处等待管理员点击，完全不占用 pool.rpc_sem
-            selected = await self.manual_verify.ask_admin(
-                account.phone,
-                img_bytes,
-                [c.label for c in cands],
-                attempt=manual_attempt,
-                max_attempts=MANUAL_VERIFY_MAX_ATTEMPTS,
-            )
-            chosen = cands[selected]
-
-            async with self.pool.rpc_slot():
-                cb = await asyncio.wait_for(msg.click(chosen.row, chosen.col), self.cfg.reply_timeout)
-            passed = "验证通过" in (getattr(cb, "message", "") or "")
-            reply = None
-            if not passed:
-                reply = await wait_reply(
-                    client,
-                    JR.username,
-                    msg.id,
-                    lambda m: not is_pending_message(m),
-                    self.cfg.reply_timeout,
-                    original=msg,
-                    old_sig=old_sig,
-                    rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
-                )
-                passed = bool(reply and "验证通过" in (getattr(reply, "text", "") or ""))
-
-            if passed:
-                return await self._resubmit_after_verify(client, account, original_query)
-
-            # 点错后巨人发来新的验证图 -> 自动进入下一轮推送新图给管理员！
-            if reply is not None and classify_message(reply) == "manual":
-                msg = reply
-                continue
-            return reply, msg.id
 
         return None, msg.id
 
@@ -846,7 +689,7 @@ class JRService:
                                     client, account, reply, text, on_progress
                                 )
                             except TimeoutError:
-                                return JRResult(ok=False, kind="error", reason="人工验证超时，本次查询已取消。")
+                                return JRResult(ok=False, kind="error", reason="安全验证超时，本次查询已取消。")
                             if reply is None:
                                 return JRResult(ok=False, kind="error", reason="安全验证未通过或已取消，请稍后重试。")
                             kind = classify_message(reply)
@@ -1036,10 +879,12 @@ class JRService:
                         btn_idx, _, _ = await self.ocr.recognize_captcha(
                             img_bytes, [c.normalized for c in cands]
                         )
+                        chosen = cands[btn_idx]
                     except OCRError as exc:
-                        return PreverifyResult("failed", f"OCR未识别({exc.code})")
+                        # OCR 读不出：随便点一个按钮，赌换新图（点错后巨人自动删旧图发新验证图）
+                        log.info("预验证 OCR 未识别 attempt=%d code=%s，随机点选换新图", attempt, exc.code)
+                        chosen = random.choice(cands)
 
-                    chosen = cands[btn_idx]
                     old_sig = msg_signature(msg)
                     async with self.pool.rpc_slot():
                         cb = await asyncio.wait_for(

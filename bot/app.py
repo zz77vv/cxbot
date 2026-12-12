@@ -17,7 +17,7 @@ from .config import Config, ConfigError
 from .db import Database
 from .handlers import register_handlers, sync_admin_menu
 from .hw import HWService
-from .jr import JRService, ManualVerifyManager
+from .jr import JRService
 from .logging_setup import setup_logging
 from .login import LoginService
 from .ocr import OCRService
@@ -50,8 +50,7 @@ class BotApp:
         )
         self.hw = HWService(cfg, self.pool, self.balances)
         self.checkins = CheckinService(self.pool, self.db)
-        self.manual_verify = ManualVerifyManager(cfg)
-        self.jr = JRService(cfg, self.db, self.pool, self.balances, self.ocr, self.manual_verify)
+        self.jr = JRService(cfg, self.db, self.pool, self.balances, self.ocr)
         self.login = LoginService(cfg, self.pool, on_enrolled=self._on_account_enrolled)
 
         self.application = (
@@ -63,7 +62,6 @@ class BotApp:
             .write_timeout(cfg.export_timeout)
             .build()
         )
-        self.manual_verify.bot = self.application.bot
 
         self.accepting = True
         self.active_requests: dict[asyncio.Task, ActiveRequest] = {}
@@ -106,7 +104,6 @@ class BotApp:
         wait_timeout: float = 5.0,
     ) -> list[ActiveRequest]:
         targets = self.list_active_requests(exclude_current=exclude_current)
-        self.manual_verify.cancel_all()
         if not targets:
             return []
         tasks = [req.task for req in targets]
@@ -188,7 +185,6 @@ class BotApp:
                 log.warning("停止轮询异常", exc_info=exc)
 
         # 2. 等待在途查询/签到请求自然结束，避免直接断库导致中断
-        self.manual_verify.cancel_all()
         in_flight = tuple(self.active_requests.keys())
         if in_flight:
             log.info("等待 %d 个在途请求完成…", len(in_flight))
