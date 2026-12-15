@@ -20,6 +20,8 @@ def parse_env_file(path: Path) -> dict[str, str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
         if "=" not in line:
             raise ConfigError(f".env 第 {lineno} 行缺少等号")
         key, val = line.split("=", 1)
@@ -45,6 +47,7 @@ class Config:
     export_timeout: float = 60.0
     balance_cache_ttl: int = 60
     result_cache_ttl: int = 300
+    hw_cache_ttl: int = 120
     ocr_timeout: float = 20.0
     login_ttl: float = 300.0
     reconnect_interval: float = 60.0
@@ -71,6 +74,16 @@ class Config:
                 return val
             except (TypeError, ValueError):
                 raise ConfigError(f"{name} 必须为正数") from None
+
+        def nonneg(name: str, default: int = 0) -> int:
+            raw = env.get(name, default)
+            try:
+                val = int(raw)
+                if val < 0:
+                    raise ValueError
+                return val
+            except (TypeError, ValueError):
+                raise ConfigError(f"{name} 必须为非负整数") from None
 
         def resolve_path(name: str, default: str) -> Path:
             raw = env.get(name, default).strip()
@@ -100,6 +113,7 @@ class Config:
             export_timeout=pos("EXPORT_TIMEOUT", 60.0, float),
             balance_cache_ttl=pos("BALANCE_CACHE_TTL", 60),
             result_cache_ttl=pos("RESULT_CACHE_TTL", 300),
+            hw_cache_ttl=nonneg("HW_CACHE_TTL", 120),
             ocr_timeout=pos("OCR_TIMEOUT", 20.0, float),
             login_ttl=pos("LOGIN_TTL", 300.0, float),
             reconnect_interval=pos("RECONNECT_INTERVAL", 60.0, float),

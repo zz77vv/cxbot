@@ -48,7 +48,7 @@ class BotApp:
             cache_ttl=cfg.balance_cache_ttl,
             on_balance_updated=self._on_balance_updated,
         )
-        self.hw = HWService(cfg, self.pool, self.balances)
+        self.hw = HWService(cfg, self.pool, self.balances, db=self.db)
         self.checkins = CheckinService(self.pool, self.db)
         self.jr = JRService(cfg, self.db, self.pool, self.balances, self.ocr)
         self.login = LoginService(cfg, self.pool, on_enrolled=self._on_account_enrolled)

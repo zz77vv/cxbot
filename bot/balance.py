@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from telethon.errors import FloodWaitError
 
+from .logging_setup import exception_summary, phone_tail
 from .targets import TARGETS, TargetBot
 from .userbots import Account, AccountUnavailable, UserbotPool, wait_reply
 
@@ -120,7 +121,12 @@ class BalanceService:
         except TimeoutError:
             return BalanceResult(ok=False, reason="通信超时")
         except Exception as exc:
-            log.warning("查询积分失败 phone=%s target=%s", account.phone, target.name, exc_info=exc)
+            log.warning(
+                "查询积分失败 phone_tail=%s target=%s %s",
+                phone_tail(account.phone),
+                target.name,
+                exception_summary(exc),
+            )
             return BalanceResult(ok=False, reason=f"异常({type(exc).__name__})")
 
     async def query_all(self) -> list[tuple[str, list[tuple[str, BalanceResult]]]]:

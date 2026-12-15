@@ -1,0 +1,18 @@
+[Unit]
+Description=cxbot external health check
+After=network-online.target cxbot.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/root/cxbot
+Environment=TZ=Asia/Shanghai
+ExecStart=/root/cxbot/.venv/bin/python /root/cxbot/scripts/healthcheck.py
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/root/cxbot/data/health

@@ -1,0 +1,31 @@
+# 示例主服务单元，默认布局：项目 /root/cxbot、虚拟环境 .venv、root 运行。
+# 如部署目录或运行用户不同，请同步修改本文件与 cxbot-health.service。
+[Unit]
+Description=CXBot modular Telegram controller
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/root/cxbot
+ExecStart=/root/cxbot/.venv/bin/python -u /root/cxbot/main.py
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Shanghai
+Restart=on-failure
+RestartSec=15
+RestartPreventExitStatus=2 3
+KillSignal=SIGTERM
+TimeoutStopSec=120
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/root/cxbot
+
+[Install]
+WantedBy=multi-user.target

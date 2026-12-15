@@ -20,6 +20,7 @@ from .balance import BalanceService
 from .config import Config
 from .db import BEIJING_TZ, CachedResult, Database, beijing_date, make_cache_key
 from .ocr import OCRError, OCRService, extract_captcha_candidates
+from .query_log import QueryTrace, finish_trace, normalize_request_id, query_fingerprint
 from .targets import (
     JR,
     JR_BUY_AMOUNTS,
@@ -62,6 +63,43 @@ EMPTY_CACHE_SENTINEL = "__JR_EMPTY__"
 JR_PREVERIFY_PROBE = "110101199001011234"
 
 ProgressCallback = Callable[[str], Awaitable[None]]
+
+
+async def _settle_shielded_task(task: asyncio.Task):
+    """等待后台数据库任务落定；外层取消不打断任务，只记录取消并继续等结果。"""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+        except BaseException:
+            # 后台任务已异常结束，统一从 task.result() 取回并抛给调用方。
+            pass
+    return task.result(), cancelled
+
+
+async def _refund_jr_claim(
+    db: Database,
+    phone: str,
+    usage_day: str,
+    *,
+    cooldown_token: float | None,
+    restore_cooldown: float,
+) -> bool:
+    """退还未派发请求的额度并恢复预写冷却；返回等待退款期间是否又收到取消。"""
+    task = asyncio.create_task(
+        db.release_jr_daily_usage(
+            phone,
+            day=usage_day,
+            cooldown_token=cooldown_token,
+            restore_cooldown=restore_cooldown,
+        )
+    )
+    _, cancelled = await _settle_shielded_task(task)
+    return cancelled
 
 
 @dataclass(frozen=True)
@@ -477,6 +515,8 @@ class JRService:
                     msg = reply
                     continue
                 return reply, msg.id
+            except TimeoutError:
+                raise
             except Exception as exc:
                 log.warning("自动验证过程异常 attempt=%d", attempt, exc_info=exc)
                 break
@@ -487,10 +527,15 @@ class JRService:
         self, client, account: Account, meta: dict, reply_msg, after_id: int
     ) -> tuple[JRResult | None, str]:
         """优先尝试导出文件，并识别会员/免费身份；24 小时内已知 free 的账号直接跳过按钮点击。"""
+        member_epoch = int(meta.get("jr_membership_epoch") or 0)
         if getattr(reply_msg, "document", None):
             path, name = await self._download_document(client, reply_msg)
-            await self.db.set_jr_membership(account.phone, "member")
-            return JRResult(ok=True, kind="file", file_path=str(path), file_name=name), "member"
+            saved = await self.db.set_jr_membership(
+                account.phone, "member", expected_epoch=member_epoch
+            )
+            return JRResult(ok=True, kind="file", file_path=str(path), file_name=name), (
+                "member" if saved else "unknown"
+            )
 
         # 已确认为 free 且距离上次检测未满 24 小时，直接跳过导出按钮点击，省时防频控
         checked_at = float(meta.get("jr_membership_checked_at") or 0.0)
@@ -511,8 +556,10 @@ class JRService:
 
         feedback = getattr(cb, "message", "") or ""
         if any(k in feedback for k in JR_FREE_EXPORT_KEYWORDS):
-            await self.db.set_jr_membership(account.phone, "free")
-            return None, "free"
+            saved = await self.db.set_jr_membership(
+                account.phone, "free", expected_epoch=member_epoch
+            )
+            return None, "free" if saved else "unknown"
 
         def _export_reply(m) -> bool:
             text = getattr(m, "text", "") or ""
@@ -531,13 +578,19 @@ class JRService:
         if cand is None:
             return None, "unknown"
         if any(k in (getattr(cand, "text", "") or "") for k in JR_FREE_EXPORT_KEYWORDS):
-            await self.db.set_jr_membership(account.phone, "free")
-            return None, "free"
+            saved = await self.db.set_jr_membership(
+                account.phone, "free", expected_epoch=member_epoch
+            )
+            return None, "free" if saved else "unknown"
 
         try:
             path, name = await self._download_document(client, cand)
-            await self.db.set_jr_membership(account.phone, "member")
-            return JRResult(ok=True, kind="file", file_path=str(path), file_name=name), "member"
+            saved = await self.db.set_jr_membership(
+                account.phone, "member", expected_epoch=member_epoch
+            )
+            return JRResult(ok=True, kind="file", file_path=str(path), file_name=name), (
+                "member" if saved else "unknown"
+            )
         except Exception as exc:
             log.warning("导出文件下载失败，降级本地翻页", exc_info=exc)
             return None, "member"
@@ -619,9 +672,41 @@ class JRService:
         merged = normalize_full_text("\n\n".join(p for p in pages if p))
         return merged, len(pages), expected_total, paginated, incomplete
 
-    async def query(self, text: str, *, on_progress: ProgressCallback | None = None) -> JRResult:
+    async def query(
+        self,
+        text: str,
+        *,
+        on_progress: ProgressCallback | None = None,
+        request_id: str | None = None,
+    ) -> JRResult:
+        trace = QueryTrace(
+            kind="jr",
+            query_hash=query_fingerprint(text),
+            request_id=normalize_request_id(request_id),
+        )
+        try:
+            res = await self._query_impl(text, on_progress=on_progress, trace=trace)
+        except asyncio.CancelledError:
+            trace.error = "cancelled"
+            finish_trace(trace, JRResult(ok=False, kind="error", reason="已取消"))
+            raise
+        except Exception as exc:
+            trace.error = f"exception:{type(exc).__name__}"
+            finish_trace(trace, JRResult(ok=False, kind="error", reason="查询异常"))
+            raise
+        finish_trace(trace, res)
+        return res
+
+    async def _query_impl(
+        self,
+        text: str,
+        *,
+        on_progress: ProgressCallback | None = None,
+        trace: QueryTrace,
+    ) -> JRResult:
         text = (text or "").strip()
         if not text:
+            trace.error = "empty_query"
             return JRResult(ok=False, kind="error", reason="查询内容不能为空。")
 
         cache_key = make_cache_key("jr", text)
@@ -631,6 +716,8 @@ class JRService:
             if cached is not None:
                 if cached.result_type == "file":
                     if cached.file_path and Path(cached.file_path).is_file():
+                        trace.cache_hit = True
+                        trace.path = "cache"
                         return JRResult(
                             ok=True,
                             kind="file",
@@ -639,8 +726,12 @@ class JRService:
                             from_cache=True,
                         )
                 elif cached.text == EMPTY_CACHE_SENTINEL:
+                    trace.cache_hit = True
+                    trace.path = "cache"
                     return JRResult(ok=True, kind="empty", text="查询空", from_cache=True)
                 elif cached.text:
+                    trace.cache_hit = True
+                    trace.path = "cache"
                     return JRResult(ok=True, kind="text", text=cached.text, from_cache=True)
 
             # 2. 选号并执行（有界换号重试，避免死循环）
@@ -648,25 +739,79 @@ class JRService:
             excluded_phones: set[str] = set()
             for _ in range(max_attempts):
                 if on_progress:
-                    await on_progress("🔎 正在选择可用协议号…")
+                    await on_progress("🔎 正在选择…")
                 account, err, fatal = await self._pick_account(on_progress, exclude_phones=excluded_phones)
                 if account is None:
+                    trace.error = "no_account"
                     return JRResult(ok=False, kind="error", reason=err, fatal_batch=fatal)
 
                 try:
                     async with self.pool.hold_account(account, wait=False) as client:
                         meta = await self.db.get_account_meta(account.phone)
-                        if meta["jr_membership"] != "member":
-                            await self.db.set_jr_cooldown(
-                                account.phone, time.time() + JR_FREE_COOLDOWN_SECONDS
-                            )
+                        trace.attempts += 1
+                        trace.account_tail = account.phone[-4:]
+                        trace.membership = meta.get("jr_membership", "unknown")
+                        is_member = meta.get("jr_membership") == "member"
+                        claimed: int | None = None
+                        cooldown_until: float | None = None
+                        previous_cooldown = float(meta.get("jr_cooldown_until") or 0.0)
+                        usage_day = ""
+                        dispatch_started = False
+                        quota_exhausted = False
 
                         if on_progress:
                             await on_progress(f"📤 正在向巨人提交查询（尾号 {account.phone[-4:]}）…")
                         async with self.pool.rpc_slot():
-                            sent = await asyncio.wait_for(
-                                client.send_message(JR.username, text), self.cfg.reply_timeout
-                            )
+                            try:
+                                if not is_member:
+                                    # 占额与退款必须使用同一个北京时间日期；shield 防止外层取消留下未知的提交结果。
+                                    usage_day = beijing_date()
+                                    claim_task = asyncio.create_task(
+                                        self.db.claim_jr_daily_usage(
+                                            account.phone, JR_FREE_DAILY_LIMIT, day=usage_day
+                                        )
+                                    )
+                                    claimed, claim_cancelled = await _settle_shielded_task(claim_task)
+                                    if claim_cancelled:
+                                        raise asyncio.CancelledError
+                                    if claimed is None:
+                                        quota_exhausted = True
+                                    else:
+                                        cooldown_until = time.time() + JR_FREE_COOLDOWN_SECONDS
+                                        await self.db.set_jr_cooldown(account.phone, cooldown_until)
+                                if not quota_exhausted:
+                                    dispatch_started = False
+                                    dispatch_started = True
+                                    sent = await asyncio.wait_for(
+                                        client.send_message(JR.username, text), self.cfg.reply_timeout
+                                    )
+                            except BaseException:
+                                cancel_during_refund = False
+                                if claimed is not None and not dispatch_started:
+                                    try:
+                                        cancel_during_refund = await _refund_jr_claim(
+                                            self.db,
+                                            account.phone,
+                                            usage_day,
+                                            cooldown_token=cooldown_until,
+                                            restore_cooldown=previous_cooldown,
+                                        )
+                                    except Exception as exc:
+                                        log.error(
+                                            "退还JR每日额度异常 phone_tail=%s error_type=%s",
+                                            account.phone[-4:],
+                                            type(exc).__name__,
+                                        )
+                                if cancel_during_refund:
+                                    raise asyncio.CancelledError
+                                raise
+                        if quota_exhausted:
+                            excluded_phones.add(account.phone)
+                            if on_progress:
+                                await on_progress(
+                                    f"⚠️ 尾号 {account.phone[-4:]} 今日免费额度已满，自动切换其他账号…"
+                                )
+                            continue
                         after_id = sent.id
                         reply = await wait_reply(
                             client,
@@ -678,10 +823,12 @@ class JRService:
                         )
 
                         if reply is None:
+                            trace.error = "wait_reply_timeout"
                             return JRResult(ok=False, kind="error", reason="等待巨人回复超时，请稍后再试。")
 
                         kind = classify_message(reply)
                         if kind == "manual":
+                            trace.path = "verification"
                             if on_progress:
                                 await on_progress("🔐 遇到安全验证，正在自动识别…")
                             try:
@@ -689,11 +836,14 @@ class JRService:
                                     client, account, reply, text, on_progress
                                 )
                             except TimeoutError:
+                                trace.error = "verification_timeout"
                                 return JRResult(ok=False, kind="error", reason="安全验证超时，本次查询已取消。")
                             if reply is None:
+                                trace.error = "verification_failed"
                                 return JRResult(ok=False, kind="error", reason="安全验证未通过或已取消，请稍后重试。")
                             kind = classify_message(reply)
                             if kind == "manual":
+                                trace.error = "verification_rejected"
                                 return JRResult(ok=False, kind="error", reason="安全验证多次未通过，本次查询已取消。")
 
                         if kind == "cooldown":
@@ -717,6 +867,8 @@ class JRService:
                                     await on_progress(f"⚠️ 尾号 {account.phone[-4:]} 积分不足，自动切换其他协议号…")
                                 continue
                             self.balances.invalidate(account.phone, JR.key)
+                            trace.path = "upstream"
+                            trace.error = "query_failed"
                             return JRResult(ok=False, kind="error", reason="巨人返回查询失败或积分不足。")
 
                         if kind == "empty" or (kind != "result" and is_basic_info_only(reply, text)):
@@ -725,9 +877,12 @@ class JRService:
                                 CachedResult("text", text=EMPTY_CACHE_SENTINEL),
                                 self.cfg.result_cache_ttl,
                             )
+                            trace.path = "empty"
                             return JRResult(ok=True, kind="empty", text="查询空")
 
                         if kind != "result":
+                            trace.path = "upstream"
+                            trace.error = "unrecognized_reply"
                             return JRResult(ok=False, kind="error", reason="无法识别巨人回复内容，请稍后重试。")
 
                         # 3. 付费购买确认
@@ -749,14 +904,19 @@ class JRService:
                                 rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                             )
                             if reply is None or classify_message(reply) != "result" or find_buy_button(reply):
+                                trace.path = "purchase"
+                                trace.error = "purchase_unconfirmed"
                                 return JRResult(ok=False, kind="error", reason="购买后未收到确认结果，请核对上游记录。")
 
                         # 4. 优先尝试「导出数据」，失败或已知免费号无缝降级本地翻页
                         if on_progress:
                             await on_progress("📥 正在获取完整结果…")
-                        exported, _ = await self._try_export(client, account, meta, reply, after_id)
+                        trace.path = "upstream_document" if getattr(reply, "document", None) else "export"
+                        exported, export_state = await self._try_export(client, account, meta, reply, after_id)
+                        trace.export = export_state
+                        if export_state in ("member", "free"):
+                            trace.membership = export_state
                         if exported is not None:
-                            await self.db.inc_jr_daily_usage(account.phone)
                             self.balances.invalidate(account.phone, JR.key)
                             await self.db.set_cache(
                                 cache_key,
@@ -768,10 +928,14 @@ class JRService:
                         merged, page_count, total_pages, paginated, incomplete = await self._collect_pages(
                             client, reply, on_progress
                         )
+                        trace.path = "pages"
+                        trace.pages = page_count
+                        trace.total_pages = total_pages
+                        trace.incomplete = incomplete
                         if not merged:
+                            trace.error = "empty_pages"
                             return JRResult(ok=False, kind="error", reason="未收集到有效查询结果。")
 
-                        await self.db.inc_jr_daily_usage(account.phone)
                         self.balances.invalidate(account.phone, JR.key)
 
                         need_file = paginated or incomplete or utf16_len(merged) > 3500
@@ -812,6 +976,7 @@ class JRService:
                 except AccountUnavailable:
                     continue
                 except FloodWaitError as exc:
+                    trace.error = "flood_wait"
                     return JRResult(
                         ok=False,
                         kind="error",
@@ -819,29 +984,96 @@ class JRService:
                         fatal_batch=True,
                     )
                 except Exception as exc:
+                    trace.error = f"exception:{type(exc).__name__}"
                     log.error("巨人查询异常", exc_info=exc)
                     return JRResult(ok=False, kind="error", reason=f"查询发生异常（{type(exc).__name__}）。")
 
+            trace.error = "retry_exhausted"
             return JRResult(ok=False, kind="error", reason="多次尝试换号仍未成功，请稍后再试。")
 
     async def preverify_account(self, account: Account, *, force: bool = False) -> PreverifyResult:
         """对单个协议号执行纯自动 OCR 预过巨人安全验证（不弹私聊、通过即停手不重发查询）。"""
         today = beijing_date()
         meta = await self.db.get_account_meta(account.phone)
+        if not force and meta.get("jr_membership") == "member":
+            return PreverifyResult("skipped", "已确认会员免验")
         if not force and meta.get("jr_preverify_date") == today:
             return PreverifyResult("skipped", "今日已预验")
         if account.flood_until > time.time():
             return PreverifyResult("unavailable", "电报限流冷却中")
         if float(meta.get("jr_cooldown_until") or 0.0) > time.time():
             return PreverifyResult("cooldown", "巨人查询冷却中")
+        if meta.get("jr_membership") == "free":
+            usage = await self.db.all_jr_daily_usage(today)
+            if usage.get(account.phone, 0) >= JR_FREE_DAILY_LIMIT:
+                return PreverifyResult("skipped", "免费号今日额度已满，跳过预验")
 
         try:
             async with self.pool.hold_account(account, wait=False) as client:
+                live_meta = await self.db.get_account_meta(account.phone)
+                # 取得账号锁后刷新日期：锁内检查、占额和写预验日期必须属于同一北京时间日。
+                today = beijing_date()
+                if not force and live_meta.get("jr_membership") == "member":
+                    return PreverifyResult("skipped", "已确认会员免验")
+                if not force and live_meta.get("jr_preverify_date") == today:
+                    return PreverifyResult("skipped", "今日已预验")
+                if float(live_meta.get("jr_cooldown_until") or 0.0) > time.time():
+                    return PreverifyResult("cooldown", "巨人查询冷却中")
+                is_member = live_meta.get("jr_membership") == "member"
+                claimed: int | None = None
+                cooldown_until: float | None = None
+                previous_cooldown = float(live_meta.get("jr_cooldown_until") or 0.0)
+                usage_day = ""
+                dispatch_started = False
+                quota_exhausted = False
                 async with self.pool.rpc_slot():
-                    sent = await asyncio.wait_for(
-                        client.send_message(JR.username, JR_PREVERIFY_PROBE),
-                        self.cfg.reply_timeout,
-                    )
+                    # 真正派发前再取一次日期：等待 RPC 槽位也可能跨过北京时间午夜。
+                    today = beijing_date()
+                    try:
+                        if not is_member:
+                            usage_day = today
+                            claim_task = asyncio.create_task(
+                                self.db.claim_jr_daily_usage(
+                                    account.phone, JR_FREE_DAILY_LIMIT, day=usage_day
+                                )
+                            )
+                            claimed, claim_cancelled = await _settle_shielded_task(claim_task)
+                            if claim_cancelled:
+                                raise asyncio.CancelledError
+                            if claimed is None:
+                                quota_exhausted = True
+                            else:
+                                cooldown_until = time.time() + JR_FREE_COOLDOWN_SECONDS
+                                await self.db.set_jr_cooldown(account.phone, cooldown_until)
+                        if not quota_exhausted:
+                            dispatch_started = False
+                            dispatch_started = True
+                            sent = await asyncio.wait_for(
+                                client.send_message(JR.username, JR_PREVERIFY_PROBE),
+                                self.cfg.reply_timeout,
+                            )
+                    except BaseException:
+                        cancel_during_refund = False
+                        if claimed is not None and not dispatch_started:
+                            try:
+                                cancel_during_refund = await _refund_jr_claim(
+                                    self.db,
+                                    account.phone,
+                                    usage_day,
+                                    cooldown_token=cooldown_until,
+                                    restore_cooldown=previous_cooldown,
+                                )
+                            except Exception as exc:
+                                log.error(
+                                    "退还未派发JR预验额度异常 phone_tail=%s error_type=%s",
+                                    account.phone[-4:],
+                                    type(exc).__name__,
+                                )
+                        if cancel_during_refund:
+                            raise asyncio.CancelledError
+                        raise
+                if quota_exhausted:
+                    return PreverifyResult("skipped", "免费号今日额度已满，跳过预验")
                 reply = await wait_reply(
                     client,
                     JR.username,
@@ -858,11 +1090,14 @@ class JRService:
                     await self.db.set_jr_cooldown(account.phone, time.time() + cd, force_free=True)
                     return PreverifyResult("cooldown", f"巨人冷却({cd}s)")
 
-                if classify_message(reply) != "manual":
-                    if meta.get("jr_membership") != "member":
+                kind = classify_message(reply)
+                if kind in ("result", "empty") or (kind != "manual" and is_basic_info_only(reply, JR_PREVERIFY_PROBE)):
+                    if not is_member:
                         await self.db.set_jr_cooldown(account.phone, time.time() + JR_FREE_COOLDOWN_SECONDS)
                     await self.db.set_jr_preverify_date(account.phone, today)
                     return PreverifyResult("already_ok", "当前免验")
+                if kind != "manual":
+                    return PreverifyResult("failed", "预验证返回异常回复")
 
                 msg = reply
                 for attempt in range(1, OCR_MAX_ATTEMPTS + 1):
@@ -906,6 +1141,8 @@ class JRService:
                         passed = bool(next_msg and "验证通过" in (getattr(next_msg, "text", "") or ""))
                     if passed:
                         # 验证通过即止步，不重发探测词，避免白扣额度或积分
+                        if not is_member:
+                            await self.db.set_jr_cooldown(account.phone, time.time() + JR_FREE_COOLDOWN_SECONDS)
                         await self.db.set_jr_preverify_date(account.phone, today)
                         return PreverifyResult("passed", "自动OCR通过")
                     if next_msg is not None and classify_message(next_msg) == "manual":
@@ -921,7 +1158,7 @@ class JRService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.warning("巨人预验证异常 phone=%s", account.phone, exc_info=exc)
+            log.warning("巨人预验证异常 phone_tail=%s", account.phone[-4:], exc_info=exc)
             return PreverifyResult("failed", f"异常({type(exc).__name__})")
 
     async def preverify_all(

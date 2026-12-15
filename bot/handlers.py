@@ -6,6 +6,8 @@ import logging
 import math
 import re
 import time
+from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
 
 from telegram import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, Update
@@ -19,7 +21,7 @@ from telegram.ext import (
     filters,
 )
 
-from .db import beijing_date
+from .db import BEIJING_TZ, beijing_date
 from .targets import JR_FREE_DAILY_LIMIT, TARGETS
 from .utils import ProgressEditor, split_text
 
@@ -33,6 +35,7 @@ COMMANDS = {
     "help": "显示使用帮助",
     "jr": "巨人查询（支持 /jr+内容 与多行批量）",
     "jrpre": "手动预过全账号巨人验证（可加 force 强制）",
+    "jrmem": "查看/重置巨人会员标记（不重置冷却、额度、预验记录）",
     "hw": "核武器私聊查询（支持多行批量）",
     "qd": "手动触发全账号签到",
     "jf": "查询全账号各平台积分",
@@ -362,15 +365,18 @@ def register_handlers(application: Application, app) -> None:
         if len(parts) != 2 or not parts[1].strip():
             await msg.reply_text("用法：/hw 查询内容\n支持多行批量（每行一条）。")
             return
-        if hw_batch_lock.locked():
+        lines = list(dict.fromkeys(ln.strip() for ln in parts[1].splitlines() if ln.strip()))
+        is_batch = len(lines) > 1
+        # 批量任务仍防重入；单条请求不在这里 fail-fast，交给 HWService 做同键合并/异键忙碌判断。
+        if is_batch and (hw_batch_lock.locked() or app.hw.is_busy):
             await msg.reply_text("已有核武器查询任务进行中，请稍候。")
             return
 
-        lines = list(dict.fromkeys(ln.strip() for ln in parts[1].splitlines() if ln.strip()))
         chat_id = update.effective_chat.id
         req_label = f"/hw {_short_label(lines[0])}" if len(lines) == 1 else f"/hw 批量({len(lines)}条)"
+        batch_guard = hw_batch_lock if is_batch else nullcontext()
 
-        async with app.track_request("hw", req_label), hw_batch_lock:
+        async with app.track_request("hw", req_label), batch_guard:
             if len(lines) == 1:
                 progress = await msg.reply_text("⏳ 正在查询核武器…")
                 editor = ProgressEditor(progress)
@@ -383,13 +389,22 @@ def register_handlers(application: Application, app) -> None:
                     await editor.update(f"❌ 核武器查询失败：{res.reason}", force=True)
                 elif res.kind == "file" and res.file_path:
                     with Path(res.file_path).open("rb") as f:
-                        await context.bot.send_document(chat_id=chat_id, document=f, filename=res.file_name)
+                        await context.bot.send_document(
+                            chat_id=chat_id,
+                            document=f,
+                            filename=res.file_name,
+                            caption="✅ 核武器查询完成（缓存）" if res.from_cache else None,
+                        )
                     try:
                         await progress.delete()
                     except TelegramError:
-                        await editor.update("✅ 核武器 TXT 已发送。", force=True)
+                        await editor.update(
+                            "✅ 核武器 TXT 已发送（缓存）。" if res.from_cache else "✅ 核武器 TXT 已发送。",
+                            force=True,
+                        )
                 else:
-                    await _deliver_text(chat_id, context.bot, editor, res.text)
+                    prefix = "✅ 核武器查询完成（缓存）\n\n" if res.from_cache else ""
+                    await _deliver_text(chat_id, context.bot, editor, prefix + res.text)
                 return
 
             summary = await msg.reply_text(f"📦 核武器批量查询：共 {len(lines)} 条，逐条执行…")
@@ -407,9 +422,15 @@ def register_handlers(application: Application, app) -> None:
                         ok_cnt += 1
                         if res.kind == "file" and res.file_path:
                             with Path(res.file_path).open("rb") as f:
-                                await context.bot.send_document(chat_id=chat_id, document=f, filename=res.file_name)
+                                await context.bot.send_document(
+                                    chat_id=chat_id,
+                                    document=f,
+                                    filename=res.file_name,
+                                    caption="✅ 核武器查询完成（缓存）" if res.from_cache else None,
+                                )
                         else:
-                            for chunk in split_text(res.text):
+                            prefix = "✅ 核武器查询完成（缓存）\n\n" if res.from_cache else ""
+                            for chunk in split_text(prefix + res.text):
                                 await context.bot.send_message(chat_id=chat_id, text=chunk)
                     else:
                         fail_cnt += 1
@@ -462,7 +483,7 @@ def register_handlers(application: Application, app) -> None:
         pre_labels = {
             "passed": "✅ 自动OCR通过",
             "already_ok": "🟢 当前免验",
-            "skipped": "⏭ 今日已预验",
+            "skipped": "⏭ 已跳过",
             "cooldown": "🟡 冷却中",
             "unavailable": "⚪ 不可用",
             "failed": "❌ 失败",
@@ -470,7 +491,7 @@ def register_handlers(application: Application, app) -> None:
         }
         async with app.track_request("jrpre", "/jrpre 巨人预验证"):
             progress = await msg.reply_text(
-                f"🔐 开始预过全账号巨人验证（{'强制全跑' if force else '跳过今日已预验'}）…"
+                f"🔐 开始预过全账号巨人验证（{'强制全跑' if force else '跳过今日已预验、已确认会员与免费号满额'}）…"
             )
             editor = ProgressEditor(progress)
             try:
@@ -486,6 +507,65 @@ def register_handlers(application: Application, app) -> None:
                 label = pre_labels.get(r.status, r.status)
                 lines.append(f"• {phone}：{label}（{r.reason}）")
             await _deliver_text(update.effective_chat.id, context.bot, editor, "\n".join(lines))
+
+    async def on_jrmem(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        parts = (msg.text or "").split()
+        meta_map = await app.db.all_account_meta()
+        phones = sorted(set(meta_map) | set(app.pool.accounts))
+
+        if len(parts) >= 2 and parts[1].casefold() in {"reset", "重置", "刷新"}:
+            selector = parts[2] if len(parts) >= 3 else "all"
+            if selector.casefold() in {"all", "全部", "*"}:
+                count = await app.db.reset_jr_membership(None)
+                await msg.reply_text(
+                    f"♻️ 已将 {count} 个账号的巨人会员标记重置为「未检测」。"
+                    "下次 /jr 查询时会重新尝试导出并自动判定会员身份。\n"
+                    "仅重置会员标记：冷却、今日免费额度、预验记录保持不变；免费号今日额度已满时，要等次日才会重新验证。"
+                )
+                return
+            if len(selector) < 4 or not selector.isdigit():
+                await msg.reply_text("用法：/jrmem reset all 或 /jrmem reset 手机号后四位以上")
+                return
+            matches = [p for p in phones if p == selector or p.endswith(selector)]
+            if not matches:
+                await msg.reply_text("未找到匹配的协议号。")
+                return
+            if len(matches) > 1:
+                await msg.reply_text(
+                    "匹配到多个协议号，请使用完整手机号或更长尾号：" + "、".join(matches)
+                )
+                return
+            count = await app.db.reset_jr_membership(matches)
+            usage_map = await app.db.all_jr_daily_usage()
+            used = usage_map.get(matches[0], 0)
+            extra = (
+                f"\n该账号今日免费额度已用 {used}/{JR_FREE_DAILY_LIMIT}，需等次日才会重新验证。"
+                if used >= JR_FREE_DAILY_LIMIT
+                else ""
+            )
+            await msg.reply_text(
+                f"♻️ 已将 {matches[0]} 的巨人会员标记重置为「未检测」"
+                f"（更新 {count} 条记录）。下次 /jr 查询时会重新尝试导出并自动判定会员身份。"
+                "冷却、今日免费额度、预验记录保持不变。" + extra
+            )
+            return
+
+        if not phones:
+            await msg.reply_text("暂无协议号。")
+            return
+        labels = {"unknown": "未检测", "free": "免费号", "member": "已确认会员"}
+        lines = ["🧾 巨人会员标记（按查询时导出结果自动更新）"]
+        for phone in phones:
+            meta = meta_map.get(phone) or {}
+            raw = meta.get("jr_membership", "unknown")
+            label = labels.get(raw, raw)
+            checked = float(meta.get("jr_membership_checked_at") or 0.0)
+            when = datetime.fromtimestamp(checked, BEIJING_TZ).strftime("%m-%d %H:%M") if checked > 0 else "从未"
+            lines.append(f"• {phone}：{label}（最近检测：{when}）")
+        lines.append("\n重置只清除会员标记，不清冷却、今日额度、预验记录。")
+        lines.append("重置：/jrmem reset all  或  /jrmem reset 手机号后四位")
+        await send_long(msg, "\n".join(lines))
 
     async def on_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not update.effective_chat or update.effective_chat.type != "private":
@@ -526,6 +606,7 @@ def register_handlers(application: Application, app) -> None:
     application.add_handler(CommandHandler("jf", on_balance, block=False))
     application.add_handler(CommandHandler("hw", on_hw, block=False))
     application.add_handler(CommandHandler("jrpre", on_jrpre, block=False))
+    application.add_handler(CommandHandler("jrmem", on_jrmem, block=False))
     application.add_handler(CommandHandler("login", on_login))
     application.add_handler(CommandHandler("cancel", on_cancel))
     # block=False 确保 /jr 全自动验证循环不会阻塞其它命令

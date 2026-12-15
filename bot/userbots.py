@@ -18,6 +18,7 @@ from telethon.sessions import MemorySession, SQLiteSession
 
 from .config import Config
 from .db import Database
+from .logging_setup import exception_summary, phone_tail
 
 log = logging.getLogger(__name__)
 
@@ -203,12 +204,16 @@ class UserbotPool:
             return ()
         for path in sorted(self.cfg.sessions_dir.glob("*.session")):
             if not path.stem.isdigit() or path.is_symlink():
-                log.warning("跳过非规范 Session 文件: %s", path.name)
+                log.warning("跳过非规范 Session 文件 phone_tail=%s", phone_tail(path.stem))
                 continue
             try:
                 self.accounts[path.stem] = Account(path.stem, path, self._factory(path))
             except Exception as exc:
-                log.error("加载 Session 失败: %s", path.stem, exc_info=exc)
+                log.error(
+                    "加载 Session 失败 phone_tail=%s %s",
+                    phone_tail(path.stem),
+                    exception_summary(exc),
+                )
                 self.accounts[path.stem] = Account(
                     path.stem, path, None, AccountState.ERROR, error_type=type(exc).__name__
                 )
@@ -274,7 +279,11 @@ class UserbotPool:
             except Exception as exc:
                 account.state = AccountState.ERROR
                 account.error_type = type(exc).__name__
-                log.warning("协议号连接检查失败 phone=%s", account.phone, exc_info=exc)
+                log.warning(
+                    "协议号连接检查失败 phone_tail=%s %s",
+                    phone_tail(account.phone),
+                    exception_summary(exc),
+                )
             return account.state
 
     @asynccontextmanager
@@ -336,7 +345,11 @@ class UserbotPool:
                 async with self.rpc_sem:
                     await asyncio.wait_for(acc.client.disconnect(), self.cfg.reply_timeout)
             except Exception as exc:
-                log.warning("断开协议号失败 phone=%s", acc.phone, exc_info=exc)
+                log.warning(
+                    "断开协议号失败 phone_tail=%s %s",
+                    phone_tail(acc.phone),
+                    exception_summary(exc),
+                )
             acc.state = AccountState.OFFLINE
 
         await asyncio.gather(*(_disconnect(a) for a in tuple(self.accounts.values())))

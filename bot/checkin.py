@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from telethon.errors import FloodWaitError
 
 from .db import Database
+from .logging_setup import exception_summary, phone_tail
 from .targets import CHECKIN_JITTER_MAX, CHECKIN_MIN_INTERVAL, TARGETS, TargetBot
 from .userbots import (
     Account,
@@ -113,7 +114,12 @@ class CheckinService:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    log.warning("签到异常 phone=%s target=%s", account.phone, target.name, exc_info=exc)
+                    log.warning(
+                        "签到异常 phone_tail=%s target=%s %s",
+                        phone_tail(account.phone),
+                        target.name,
+                        exception_summary(exc),
+                    )
                     res = CheckinResult("failed", type(exc).__name__)
         except AccountUnavailable:
             return CheckinResult("unavailable", "账号不可用")
@@ -174,7 +180,12 @@ class CheckinService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.error("签到调度异常 phone=%s target=%s", account.phone, target.name, exc_info=exc)
+                log.error(
+                    "签到调度异常 phone_tail=%s target=%s %s",
+                    phone_tail(account.phone),
+                    target.name,
+                    exception_summary(exc),
+                )
                 await asyncio.sleep(60)
 
     def ensure_scheduled(self, create_task) -> None:
@@ -184,5 +195,5 @@ class CheckinService:
                 if key not in self._tasks or self._tasks[key].done():
                     self._tasks[key] = create_task(
                         self._scheduler_loop(acc, target),
-                        name=f"checkin:{acc.phone}:{target.name}",
+                        name=f"checkin:...{phone_tail(acc.phone)}:{target.name}",
                     )
