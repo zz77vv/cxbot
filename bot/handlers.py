@@ -112,6 +112,19 @@ async def sync_admin_menu(bot, admin_id: int) -> None:
         log.warning("同步管理员菜单失败", exc_info=exc)
 
 
+def _release_summary(targets, now_mono: float) -> str:
+    if not targets:
+        return "当前没有进行中的请求需要释放。"
+    ended = sum(req.task.done() for req in targets)
+    lines = [f"已请求取消 {len(targets)} 个任务，已结束 {ended} 个，尚未结束 {len(targets) - ended} 个。"]
+    for req in targets:
+        status = "已结束" if req.task.done() else "等待结束"
+        if not req.task.done():
+            status += f"，已运行 {max(0, int(now_mono - req.started_at))}s"
+        lines.append(f"• {req.label}（{status}）")
+    return "\n".join(lines)
+
+
 def register_handlers(application: Application, app) -> None:
     balance_lock = asyncio.Lock()
     hw_batch_lock = asyncio.Lock()
@@ -460,16 +473,8 @@ def register_handlers(application: Application, app) -> None:
 
     async def on_release(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
-        now_mono = time.monotonic()
-        released = await app.release_requests(exclude_current=True)
-        if not released:
-            await msg.reply_text("当前没有进行中的请求需要释放。")
-            return
-        lines = [f"🧹 已手动释放 {len(released)} 个进行中请求："]
-        for req in released:
-            elapsed = max(0, int(now_mono - req.started_at))
-            lines.append(f"• {req.label}（已运行 {elapsed}s）")
-        await send_long(msg, "\n".join(lines))
+        targets = await app.release_requests(exclude_current=True)
+        await send_long(msg, _release_summary(targets, time.monotonic()))
 
     async def on_jrpre(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message

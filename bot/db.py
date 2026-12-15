@@ -188,8 +188,8 @@ class Database:
     async def tx(self):
         async with self._lock:
             assert self.conn is not None, "Database not opened"
-            await self.conn.execute("BEGIN IMMEDIATE")
             try:
+                await self.conn.execute("BEGIN IMMEDIATE")
                 yield self.conn
                 await self.conn.commit()
             except BaseException:
@@ -210,24 +210,15 @@ class Database:
 
     async def ping(self, *, write: bool = False) -> None:
         """健康检查：至少完成一次读；write=True 时额外写一行心跳并提交。"""
-        async with self._lock:
-            assert self.conn is not None, "Database not opened"
-            async with self.conn.execute("SELECT 1") as cur:
-                await cur.fetchone()
-            if not write:
-                return
-            now = time.time()
-            await self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                await self.conn.execute(
-                    "INSERT INTO health_state(key, value, updated_at) VALUES('bot_check', 'ok', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                    (now,),
-                )
-                await self.conn.commit()
-            except BaseException:
-                await self.conn.rollback()
-                raise
+        if not write:
+            await self.fetchone("SELECT 1")
+            return
+        async with self.tx() as conn:
+            await conn.execute(
+                "INSERT INTO health_state(key, value, updated_at) VALUES('bot_check', 'ok', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (time.time(),),
+            )
 
     # ---------- 账号状态与 JR 会员/冷却 ----------
 

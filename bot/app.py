@@ -6,7 +6,7 @@ import logging
 import signal
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 
 from telegram.ext import Application
@@ -138,8 +138,15 @@ class BotApp:
                 log.warning("清理过期缓存失败", exc_info=exc)
 
     async def run(self) -> None:
-        self.process_lock.acquire()
-        log_handler = setup_logging(self.cfg)
+        with ExitStack() as cleanup:
+            self.process_lock.acquire()
+            cleanup.callback(self.process_lock.close)
+            log_handler = setup_logging(self.cfg)
+            cleanup.callback(log_handler.close)
+            cleanup.callback(logging.getLogger().removeHandler, log_handler)
+            await self._run_services()
+
+    async def _run_services(self) -> None:
         try:
             await self.db.open()
             await self.pool.start()
@@ -171,9 +178,6 @@ class BotApp:
                     loop.remove_signal_handler(sig)
         finally:
             await self.close()
-            self.process_lock.close()
-            logging.getLogger().removeHandler(log_handler)
-            log_handler.close()
 
     async def close(self) -> None:
         # 1. 停止接收新请求并停止轮询
