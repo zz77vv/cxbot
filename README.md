@@ -88,3 +88,9 @@ systemctl list-timers --all cxbot-health.timer
 ```
 
 `cxbot-health.timer` 是启用入口，由它拉起 oneshot 的 `cxbot-health.service`，无需单独启用后者。`cxbot-health.service` 设置 `ProtectSystem=strict`、`ProtectHome=read-only`，项目内仅通过 `ReadWritePaths=/root/cxbot/data/health` 开放写权限（另有 `PrivateTmp` 私有临时目录）；启用前必须按上面的命令预建该目录并设为 `0700 root:root`。`HEALTH_STATE_PATH` 必须仍位于该可写目录内（默认即其下的 `alert_state.json`）；若修改可写目录本身，需同步修改 `ReadWritePaths` 与目录权限。
+
+## /jr 运行说明（2026-12-30）
+
+- 自动购买仅接受单个明确标注 5、10 或 50 积分的购买按钮。价格不明时不点击，购买结果不明时请先核对上游记录。
+- 空结果缓存最长 60 秒。翻页从第三页开始估算剩余时间，手动取消时尝试在 3 秒内发送已收集的部分结果，不写入结果缓存。
+- query_done 的 stages 记录 pick、wait、export、pages 各阶段累计毫秒数，jr_delivery 单独记录回复耗时。未知回复只记录结构信息。

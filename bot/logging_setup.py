@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import traceback
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -174,6 +175,28 @@ def _attach_redaction_filter(handler: logging.Handler, redaction: RedactionFilte
     handler.addFilter(redaction)
 
 
+class ReconnectFilter(logging.Filter):
+    """Only coalesce the identical Telethon zero-retry error in the rotating file."""
+    def __init__(self):
+        super().__init__()
+        self.last = None
+        self.skipped = 0
+
+    def filter(self, record):
+        if (record.name != "telethon.network.mtprotosender"
+                or record.getMessage() != "Automatic reconnection failed 0 time(s)"):
+            return True
+        now = time.monotonic()
+        if self.last is not None and now - self.last < 30:
+            self.skipped += 1
+            return False
+        if self.skipped:
+            record.msg = record.getMessage() + f" suppressed={self.skipped}"
+            record.args = ()
+        self.last, self.skipped = now, 0
+        return True
+
+
 def setup_logging(cfg: Config) -> logging.Handler:
     cfg.log_file.parent.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(
@@ -184,6 +207,7 @@ def setup_logging(cfg: Config) -> logging.Handler:
     formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     # 日志格式没有时区后缀，统一强制北京时间，避免主机 TZ=UTC 时健康检查错位。
     formatter.converter = lambda seconds: datetime.fromtimestamp(seconds, BEIJING_TZ).timetuple()
+    handler.addFilter(ReconnectFilter())
     handler.setFormatter(formatter)
     handler._cxbot_managed = True  # type: ignore[attr-defined]
 

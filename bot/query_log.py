@@ -1,6 +1,7 @@
 """查询链路结构化日志：只记录脱敏元数据，不写查询原文和结果正文。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import hmac
 import logging
@@ -86,6 +87,16 @@ class QueryTrace:
     attempts: int = 0
     error: str = ""
     finished: bool = False
+    timings: dict[str, int] = field(default_factory=dict)
+
+    @contextmanager
+    def measure(self, stage: str):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            elapsed = int((time.monotonic() - start) * 1000)
+            self.timings[stage] = self.timings.get(stage, 0) + elapsed
 
 
 def finish_trace(trace: QueryTrace, result: Any) -> None:
@@ -100,7 +111,7 @@ def finish_trace(trace: QueryTrace, result: Any) -> None:
     log.info(
         "query_done kind=%s request_id=%s qhash=%s cache_hit=%s account_tail=%s "
         "membership=%s path=%s export=%s pages=%d total_pages=%s incomplete=%s "
-        "attempts=%d result_kind=%s result_bytes=%d error=%s duration_ms=%d",
+        "attempts=%d result_kind=%s result_bytes=%d error=%s stages=%s duration_ms=%d",
         _safe(trace.kind),
         _safe(trace.request_id),
         _safe(trace.query_hash),
@@ -116,5 +127,6 @@ def finish_trace(trace: QueryTrace, result: Any) -> None:
         _safe(kind),
         size,
         _safe(trace.error if not ok or trace.error else None),
+        ",".join(f"{k}:{v}" for k, v in trace.timings.items()) or "-",
         duration_ms,
     )

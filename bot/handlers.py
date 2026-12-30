@@ -23,6 +23,7 @@ from telegram.ext import (
 
 from .db import BEIJING_TZ, beijing_date
 from .targets import JR_FREE_DAILY_LIMIT, TARGETS
+from .jr import PagesCancelled
 from .utils import ProgressEditor, split_text
 
 log = logging.getLogger(__name__)
@@ -300,6 +301,13 @@ def register_handlers(application: Application, app) -> None:
             await bot.send_message(chat_id=chat_id, text=chunk)
 
     async def _deliver_jr_result(chat_id: int, bot, editor: ProgressEditor, res) -> None:
+        start = time.monotonic()
+        try:
+            await _send_jr_result(chat_id, bot, editor, res)
+        finally:
+            log.info("jr_delivery duration_ms=%d", int((time.monotonic() - start) * 1000))
+
+    async def _send_jr_result(chat_id, bot, editor, res):
         if not res.ok:
             await editor.update(f"❌ 巨人查询未完成：{res.reason}", force=True)
             return
@@ -324,6 +332,17 @@ def register_handlers(application: Application, app) -> None:
         prefix = "✅ 巨人查询完成（命中缓存）\n\n" if res.from_cache else "✅ 巨人查询完成\n\n"
         await _deliver_text(chat_id, bot, editor, prefix + res.text)
 
+    async def _send_partial(exc, bot, chat_id):
+        if not isinstance(exc, PagesCancelled) or not exc.partial or not app.accepting or app.pool.stopping:
+            return
+        try:
+            await asyncio.wait_for(bot.send_document(
+                chat_id=chat_id, document=("已取消，以下为部分结果\n\n" + exc.partial).encode(),
+                filename="巨人查询部分结果.txt", caption="⚠️ 已取消，仅包含已收集的页面。",
+            ), timeout=3)
+        except Exception as err:
+            log.warning("jr_partial_delivery_failed type=%s", type(err).__name__)
+
     async def on_jr(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
         body = parse_jr_input(msg.text, context.bot.username)
@@ -343,7 +362,8 @@ def register_handlers(application: Application, app) -> None:
                 editor = ProgressEditor(progress)
                 try:
                     res = await app.jr.query(lines[0], on_progress=editor.update)
-                except asyncio.CancelledError:
+                except asyncio.CancelledError as exc:
+                    await _send_partial(exc, context.bot, chat_id)
                     await _mark_cancelled(editor, "🛑 巨人查询已手动取消并释放。")
                     raise
                 await _deliver_jr_result(chat_id, context.bot, editor, res)
@@ -380,7 +400,8 @@ def register_handlers(application: Application, app) -> None:
                     await summary_ed.update(
                         f"📦 巨人批量进度：{idx}/{len(lines)}（命中 {hit_cnt}，空 {empty_cnt}，失败 {fail_cnt}）"
                     )
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
+                await _send_partial(exc, context.bot, chat_id)
                 if p_ed is not None:
                     await _mark_cancelled(p_ed, "🛑 已手动取消。")
                 remain = len(lines) - hit_cnt - empty_cnt - fail_cnt

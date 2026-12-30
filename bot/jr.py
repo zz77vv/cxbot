@@ -155,6 +155,24 @@ def parse_cooldown_seconds(msg) -> int | None:
     return max(1, int(m.group(1))) if m else None
 
 
+class PagesCancelled(asyncio.CancelledError):
+    def __init__(self, pages):
+        super().__init__()
+        self.partial = normalize_full_text("\n\n".join(pages))
+
+
+def approved_price(msg) -> int | None:
+    labels = [b.text for row in (getattr(msg, "buttons", None) or [])
+              for b in row if "购买" in (getattr(b, "text", "") or "")]
+    if len(labels) != 1:
+        return None
+    label = labels[0].translate(str.maketrans("（）：", "():"))
+    match = re.fullmatch(r"\s*[💳💰🛒]?\ufe0f?\s*购买\s*(?::|(?P<opening>\())?\s*(?P<price>[1-9][0-9]?)\s*积分\s*(?(opening)\))\s*", label)
+    if match and int(match["price"]) in JR_BUY_AMOUNTS:
+        return int(match["price"])
+    return None
+
+
 def find_buy_button(msg) -> tuple[int, int, str] | None:
     generic = None
     for r, row in enumerate(getattr(msg, "buttons", None) or []):
@@ -606,6 +624,14 @@ class JRService:
     ) -> tuple[str, int, int | None, bool, bool]:
         """本地翻页收集（最多 200 页），返回 (merged_text, page_count, total_pages, is_paginated, incomplete)。"""
         pages: list[str] = []
+        try:
+            return await self._read_pages(client, first_msg, on_progress, pages)
+        except asyncio.CancelledError:
+            if pages:
+                raise PagesCancelled(pages) from None
+            raise
+
+    async def _read_pages(self, client, first_msg, on_progress, pages):
         seen_sigs: set[tuple] = set()
         current = first_msg
         first_info = parse_page_info(first_msg)
@@ -613,6 +639,7 @@ class JRService:
         paginated = bool((first_info and first_info[1] > 1) or find_next_page_button(first_msg))
         incomplete = False
         last_page_num = 0
+        started = time.monotonic()
 
         for page_idx in range(1, JR_MAX_PAGES + 1):
             info = parse_page_info(current)
@@ -629,11 +656,16 @@ class JRService:
                 incomplete = True
                 break
             seen_sigs.add(sig)
-            pages.append(clean_page_text(current))
+            pages.append(sig[1])
 
             if on_progress and paginated:
                 if info:
-                    await on_progress(f"📄 正在收集结果：第 {info[0]}/{info[1]} 页…")
+                    elapsed = time.monotonic() - started
+                    status = f"📄 第 {info[0]}/{info[1]} 页 · 已用 {int(elapsed)} 秒"
+                    if page_idx >= 3 and info[1] > info[0]:
+                        eta = math.ceil(elapsed * (info[1] - info[0]) / (page_idx - 1))
+                        status += f" · 预计剩余 {eta} 秒"
+                    await on_progress(status)
                 else:
                     await on_progress(f"📄 正在收集结果：第 {page_idx} 页…")
 
@@ -746,7 +778,8 @@ class JRService:
             for _ in range(max_attempts):
                 if on_progress:
                     await on_progress("🔎 正在选择…")
-                account, err, fatal = await self._pick_account(on_progress, exclude_phones=excluded_phones)
+                with trace.measure("pick"):
+                    account, err, fatal = await self._pick_account(on_progress, exclude_phones=excluded_phones)
                 if account is None:
                     trace.error = "no_account"
                     return JRResult(ok=False, kind="error", reason=err, fatal_batch=fatal)
@@ -819,14 +852,15 @@ class JRService:
                                 )
                             continue
                         after_id = sent.id
-                        reply = await wait_reply(
-                            client,
-                            JR.username,
-                            after_id,
-                            lambda m: not is_pending_message(m),
-                            self.cfg.reply_timeout,
-                            rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
-                        )
+                        with trace.measure("wait"):
+                            reply = await wait_reply(
+                                client,
+                                JR.username,
+                                after_id,
+                                lambda m: not is_pending_message(m),
+                                self.cfg.reply_timeout,
+                                rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
+                            )
 
                         if reply is None:
                             trace.error = "wait_reply_timeout"
@@ -892,22 +926,31 @@ class JRService:
                             await self.db.set_cache(
                                 cache_key,
                                 CachedResult("text", text=EMPTY_CACHE_SENTINEL),
-                                self.cfg.result_cache_ttl,
+                                min(60, self.cfg.result_cache_ttl),
                             )
                             trace.path = "empty"
                             return JRResult(ok=True, kind="empty", text="查询空")
 
                         if kind != "result":
                             trace.path = "upstream"
+                            log.info("jr_unknown request_id=%s rows=%d document=%s media=%s",
+                                     trace.request_id, len(getattr(reply, "buttons", None) or []),
+                                     bool(getattr(reply, "document", None)), bool(getattr(reply, "media", None)))
                             trace.error = "unrecognized_reply"
                             return JRResult(ok=False, kind="error", reason="无法识别巨人回复内容，请稍后重试。")
 
                         # 3. 付费购买确认
                         buy = find_buy_button(reply)
                         if buy:
+                            price = approved_price(reply)
+                            if price is None:
+                                trace.error = "price_blocked"
+                                return JRResult(ok=False, kind="error", reason="购买金额不明确或超出允许档位，未点击购买。")
                             if on_progress:
-                                await on_progress(f"💳 正在确认购买（{buy[2]}）…")
+                                await on_progress(f"💳 正在确认购买（{price} 积分）…")
                             old_sig = msg_signature(reply)
+                            self.balances.invalidate(account.phone, JR.key)
+                            trace.path = "purchase"
                             async with self.pool.rpc_slot():
                                 await asyncio.wait_for(reply.click(buy[0], buy[1]), self.cfg.reply_timeout)
                             reply = await wait_reply(
@@ -923,13 +966,14 @@ class JRService:
                             if reply is None or classify_message(reply) != "result" or find_buy_button(reply):
                                 trace.path = "purchase"
                                 trace.error = "purchase_unconfirmed"
-                                return JRResult(ok=False, kind="error", reason="购买后未收到确认结果，请核对上游记录。")
+                                return JRResult(ok=False, kind="error", reason="购买后未收到确认结果，请核对上游记录。", fatal_batch=True)
 
                         # 4. 优先尝试「导出数据」，失败或已知免费号无缝降级本地翻页
                         if on_progress:
                             await on_progress("📥 正在获取完整结果…")
                         trace.path = "upstream_document" if getattr(reply, "document", None) else "export"
-                        exported, export_state = await self._try_export(client, account, meta, reply, after_id)
+                        with trace.measure("export"):
+                            exported, export_state = await self._try_export(client, account, meta, reply, after_id)
                         trace.export = export_state
                         if export_state in ("member", "free"):
                             trace.membership = export_state
@@ -942,9 +986,10 @@ class JRService:
                             )
                             return exported
 
-                        merged, page_count, total_pages, paginated, incomplete = await self._collect_pages(
-                            client, reply, on_progress
-                        )
+                        with trace.measure("pages"):
+                            merged, page_count, total_pages, paginated, incomplete = await self._collect_pages(
+                                client, reply, on_progress
+                            )
                         trace.path = "pages"
                         trace.pages = page_count
                         trace.total_pages = total_pages
@@ -991,6 +1036,9 @@ class JRService:
                         return JRResult(ok=True, kind="text", text=merged)
 
                 except AccountUnavailable:
+                    if trace.path == "purchase":
+                        trace.error = "purchase_unconfirmed"
+                        return JRResult(ok=False, kind="error", reason="购买状态未知，请先核对扣款。", fatal_batch=True)
                     continue
                 except FloodWaitError as exc:
                     trace.error = "flood_wait"
@@ -1002,6 +1050,8 @@ class JRService:
                     )
                 except Exception as exc:
                     trace.error = f"exception:{type(exc).__name__}"
+                    if trace.path == "purchase":
+                        return JRResult(ok=False, kind="error", reason="购买状态未知，请先核对扣款。", fatal_batch=True)
                     log.error("巨人查询异常", exc_info=exc)
                     return JRResult(ok=False, kind="error", reason=f"查询发生异常（{type(exc).__name__}）。")
 
