@@ -153,17 +153,17 @@ async def test_jr_ocr_failure_auto_retries_without_manual_fallback(tmp_path):
         ocr = SimpleNamespace(recognize_captcha=AsyncMock(side_effect=OCRError("LowConfidence")))
         jr = JRService(cfg, db, pool, SimpleNamespace(), ocr)
 
-        # 每轮点错后巨人换新图，3 轮后 wait_reply 超时返回 None → 放弃
-        m2 = _msg(3, "安全验证", buttons=[[_btn("甲"), _btn("乙")]], media=object())
-        m3 = _msg(4, "安全验证", buttons=[[_btn("甲"), _btn("乙")]], media=object())
-        with patch.object(jr_mod, "wait_reply", new=AsyncMock(side_effect=[m2, m3, None])):
+        # 每轮点错后巨人换新图，达到 OCR_MAX_ATTEMPTS 轮后 wait_reply 超时返回 None → 放弃
+        from bot.targets import OCR_MAX_ATTEMPTS
+
+        extras = [_msg(3 + i, "安全验证", buttons=[[_btn("甲"), _btn("乙")]], media=object()) for i in range(OCR_MAX_ATTEMPTS - 1)]
+        with patch.object(jr_mod, "wait_reply", new=AsyncMock(side_effect=[*extras, None])):
             reply, after_id = await jr._solve_verification(client, None, verify_msg, "need_verify", None)
 
-        assert reply is None  # 3 轮未通过，放弃本轮
+        assert reply is None  # 连续未通过，放弃本轮
         assert verify_msg.click.await_count == 1
-        assert m2.click.await_count == 1
-        assert m3.click.await_count == 1
-        assert ocr.recognize_captcha.await_count == 3
+        assert all(m.click.await_count == 1 for m in extras)
+        assert ocr.recognize_captcha.await_count == OCR_MAX_ATTEMPTS
     finally:
         await db.close()
 

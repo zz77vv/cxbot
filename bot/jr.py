@@ -491,7 +491,7 @@ class JRService:
         msg = current_msg
 
         for attempt in range(1, OCR_MAX_ATTEMPTS + 1):
-            cands = extract_captcha_candidates(msg)
+            cands = extract_captcha_candidates(msg, only_callback=True)
             if not cands or not getattr(msg, "media", None):
                 break
             try:
@@ -879,10 +879,34 @@ class JRService:
                                 trace.error = "verification_timeout"
                                 return JRResult(ok=False, kind="error", reason="安全验证超时，本次查询已取消。")
                             if reply is None:
+                                if any(
+                                    p != account.phone
+                                    and p not in excluded_phones
+                                    and a.state == AccountState.ONLINE
+                                    for p, a in self.pool.accounts.items()
+                                ):
+                                    excluded_phones.add(account.phone)
+                                    if on_progress:
+                                        await on_progress(
+                                            f"⚠️ 尾号 {account.phone[-4:]} 安全验证未通过，自动切换其他协议号…"
+                                        )
+                                    continue
                                 trace.error = "verification_failed"
                                 return JRResult(ok=False, kind="error", reason="安全验证未通过或已取消，请稍后重试。")
                             kind = classify_message(reply)
                             if kind == "manual":
+                                if any(
+                                    p != account.phone
+                                    and p not in excluded_phones
+                                    and a.state == AccountState.ONLINE
+                                    for p, a in self.pool.accounts.items()
+                                ):
+                                    excluded_phones.add(account.phone)
+                                    if on_progress:
+                                        await on_progress(
+                                            f"⚠️ 尾号 {account.phone[-4:]} 安全验证多次未通过，自动切换其他协议号…"
+                                        )
+                                    continue
                                 trace.error = "verification_rejected"
                                 return JRResult(ok=False, kind="error", reason="安全验证多次未通过，本次查询已取消。")
 
@@ -1178,7 +1202,7 @@ class JRService:
 
                 msg = reply
                 for attempt in range(1, OCR_MAX_ATTEMPTS + 1):
-                    cands = extract_captcha_candidates(msg)
+                    cands = extract_captcha_candidates(msg, only_callback=True)
                     if not cands or not getattr(msg, "media", None):
                         return PreverifyResult("failed", "验证码按钮异常")
                     async with self.pool.rpc_slot():

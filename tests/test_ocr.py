@@ -115,3 +115,98 @@ def test_ocr_whole_line_fallback_when_segmentation_fails():
     )
     assert (idx, ch) == (3, "牛")
     assert conf == pytest.approx(0.88)
+
+
+def _make_distinct_5_glyph_captcha(dup_pair: tuple[int, int] = (1, 4)) -> bytes:
+    """生成 5 个形状截然不同、但 dup_pair 两格图案相同且带 1px 干扰线的合成验证码。"""
+    img = Image.new("RGB", (720, 230), (248, 248, 242))
+    draw = ImageDraw.Draw(img)
+
+    def _draw_shape(kind: int, cx: int, cy: int):
+        if kind == 0:  # 空心方框（类似 口/日）
+            draw.rectangle((cx - 26, cy - 28, cx + 26, cy + 28), fill=(15, 18, 15))
+            draw.rectangle((cx - 14, cy - 16, cx + 14, cy + 16), fill=(248, 248, 242))
+        elif kind == 1:  # 粗十字（类似 十/木）
+            draw.rectangle((cx - 28, cy - 8, cx + 28, cy + 8), fill=(15, 18, 15))
+            draw.rectangle((cx - 8, cy - 30, cx + 8, cy + 30), fill=(15, 18, 15))
+        elif kind == 2:  # 三横一竖（类似 王）
+            draw.rectangle((cx - 26, cy - 28, cx + 26, cy - 16), fill=(15, 18, 15))
+            draw.rectangle((cx - 20, cy - 6, cx + 20, cy + 6), fill=(15, 18, 15))
+            draw.rectangle((cx - 28, cy + 16, cx + 28, cy + 28), fill=(15, 18, 15))
+            draw.rectangle((cx - 7, cy - 26, cx + 7, cy + 26), fill=(15, 18, 15))
+        else:  # 倒 L / 刀形
+            draw.rectangle((cx - 26, cy - 28, cx + 26, cy - 14), fill=(15, 18, 15))
+            draw.rectangle((cx + 10, cy - 28, cx + 26, cy + 28), fill=(15, 18, 15))
+            draw.rectangle((cx - 14, cy + 12, cx + 26, cy + 28), fill=(15, 18, 15))
+
+    centers = [148, 250, 355, 461, 565]
+    shapes = [None] * 5
+    shapes[dup_pair[0]] = 2
+    shapes[dup_pair[1]] = 2
+    other_kinds = iter([0, 1, 3])
+    for i in range(5):
+        if shapes[i] is None:
+            shapes[i] = next(other_kinds)
+        _draw_shape(shapes[i], centers[i], 150)
+
+    # 添加贯穿全图的 1px 细斜干扰线
+    draw.line((40, 110, 680, 185), fill=(30, 30, 30), width=1)
+    draw.line((60, 195, 670, 95), fill=(30, 30, 30), width=1)
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_ocr_visual_joint_recovers_via_elimination_when_dup_pair_unrecognized():
+    # dup_pair=(1, 4) 为同一个字（假设答案是按钮 "王"），
+    # 即使 OCR 对第 1、4 格完全读不出任何概率，只要认出另外 3 格（口/木/刀），排除法仍应唯一命中 "王"。
+    img_bytes = _make_distinct_5_glyph_captcha((1, 4))
+
+    class _ElimEngine:
+        def __init__(self):
+            self.calls = 0
+
+        def set_ranges(self, charset):
+            pass
+
+        def classification(self, image_bytes, probability=True, png_fix=True):
+            self.calls += 1
+            # 前 5 格（每格 1 或 2 视图）：
+            # 0 -> 口 (fast path 0.95)
+            # 1 -> 空 (2 视图均空)
+            # 2 -> 木 (fast path 0.95)
+            # 3 -> 刀 (fast path 0.95)
+            # 4 -> 空 (2 视图均空)
+            # 后续对 1、4 格补测 ±10° 依然为空
+            seq = [
+                ("口", 0.95),
+                ("", 0.0), ("", 0.0),
+                ("木", 0.95),
+                ("刀", 0.95),
+                ("", 0.0), ("", 0.0),
+            ]
+            if self.calls <= len(seq):
+                t, c = seq[self.calls - 1]
+                return {"text": t, "confidence": c}
+            return {"text": "", "confidence": 0.0}
+
+    idx, ch, conf = recognize_duplicate_char_sync(
+        img_bytes, ["口", "木", "王", "刀"], _ElimEngine()
+    )
+    assert (idx, ch) == (2, "王")
+    assert conf >= 0.35
+
+
+def test_extract_captcha_candidates_only_callback_filters_url_buttons():
+    from telethon.tl.types import KeyboardButtonCallback, KeyboardButtonUrl
+
+    msg = SimpleNamespace(
+        buttons=[[
+            SimpleNamespace(text="王", button=KeyboardButtonCallback(text="王", data=b"1")),
+            SimpleNamespace(text="广", button=KeyboardButtonUrl(text="广", url="https://example.com")),
+            SimpleNamespace(text="石", button=KeyboardButtonCallback(text="石", data=b"2")),
+        ]]
+    )
+    cands = extract_captcha_candidates(msg, only_callback=True)
+    assert [c.label for c in cands] == ["王", "石"]
+

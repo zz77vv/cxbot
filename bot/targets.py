@@ -57,7 +57,7 @@ JR_EXPORT_KEYWORDS = ("导出数据",)
 JR_FREE_EXPORT_KEYWORDS = ("免费用户暂不支持导出", "请充值后再使用")
 JR_BANNED_KEYWORDS = ("账户已封禁", "账号已封禁", "已被封禁", "账户被封禁", "账号被封禁")
 
-OCR_MAX_ATTEMPTS = 3
+OCR_MAX_ATTEMPTS = 5
 OCR_MIN_CONFIDENCE = 0.35
 OCR_IGNORE_BUTTON_KEYWORDS = (
     "刷新", "换一张", "看不清", "取消", "返回", "关闭",
