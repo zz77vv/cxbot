@@ -47,7 +47,7 @@ _REDACTED = "[REDACTED]"
 _ALLOWED_STATUS = {"healthy", "unhealthy"}
 _ALLOWED_PENDING = {"", "故障", "仍未恢复", "恢复"}
 _ALLOWED_NOTICE = {"", "故障", "仍未恢复", "恢复"}
-_NUMERIC_STATE_FIELDS = ("last_alert_at", "last_ok_at", "pending_since")
+_NUMERIC_STATE_FIELDS = ("last_alert_at", "last_ok_at", "pending_since", "observed_at")
 
 
 def _percent_escape_pattern(value: str) -> str:
@@ -206,7 +206,21 @@ def _log_candidates(log_path: Path, rotated_backups: int) -> list[Path]:
     return candidates
 
 
-def _count_log_errors(data: bytes, lower: float, upper: float) -> int:
+def check_heartbeat(path: Path) -> tuple[bool, str]:
+    try:
+        with path.open("rb") as stream:
+            age = time.time() - os.fstat(stream.fileno()).st_mtime
+            failed = int(stream.read(32))
+        if not -30 <= age <= 120:
+            return False, "主循环心跳过期或时间异常"
+        if failed:
+            return False, f"后台任务或轮询停止 {failed} 项"
+        return True, "主循环心跳正常"
+    except (OSError, ValueError):
+        return False, "心跳缺失或不可读"
+
+
+def _count_log_errors(data: bytes, lower: float, upper: float, bursts=None) -> int:
     count = 0
     # 日志轮转以字节/换行切分；只按 LF 分行，避免消息内的 U+2028 等被当成新日志行。
     for raw_line in data.split(b"\n"):
@@ -220,7 +234,11 @@ def _count_log_errors(data: bytes, lower: float, upper: float) -> int:
         except ValueError:
             continue
         if lower <= ts <= upper:
-            count += 1
+            if (bursts is not None and "[ERROR] telegram.ext.Updater:" in line
+                    and "polling for updates" in line and "error_type=NetworkError" in line):
+                bursts.add(int(ts))
+            else:
+                count += 1
     return count
 
 
@@ -246,6 +264,7 @@ def check_logs(
         lower = now - window_sec
         upper = now + FUTURE_SKEW_SEC
         incomplete: list[str] = []
+        bursts = set()
         for path in _log_candidates(log_path, rotated_backups):
             if not path.is_file():
                 continue
@@ -257,9 +276,15 @@ def check_logs(
                 prefix = data[:max_bytes]
                 last_newline = prefix.rfind(b"\n")
                 if last_newline >= 0:
-                    count += _count_log_errors(prefix[: last_newline + 1], lower, upper)
+                    count += _count_log_errors(prefix[: last_newline + 1], lower, upper, bursts)
                 continue
-            count += _count_log_errors(data, lower, upper)
+            count += _count_log_errors(data, lower, upper, bursts)
+        # 以第一条错误为窗口起点，跨轮转文件合并一分钟内的轮询网络重试。
+        until = 0
+        for ts in sorted(bursts):
+            if ts >= until:
+                count += 1
+                until = ts + 60
         if incomplete:
             detail = (
                 f"日志扫描超过上限 {max_bytes} 字节，结果不完整: {', '.join(incomplete)}；"
@@ -268,6 +293,8 @@ def check_logs(
             return False, detail, count
         ok = count < threshold
         detail = f"最近 {window_sec // 60} 分钟 ERROR/CRITICAL {count} 条（阈值 {threshold}）"
+        if bursts:
+            detail += "（轮询网络错误按一分钟合并）"
         return ok, detail, count
     except Exception as exc:
         return False, f"LOG_CHECK_ERROR:{type(exc).__name__}", count
@@ -434,6 +461,22 @@ def plan_notice(healthy: bool, state: dict, now: float, repeat_sec: int) -> str:
     return ""
 
 
+def quiet_notice(checks, heartbeat, state, now):
+    """日志仅供诊断。服务及心跳异常需跨两轮确认，已通知的故障不重复发。"""
+    healthy = checks["service"][0] and checks["database"][0] and heartbeat[0]
+    previous = state.pop("observed_at", None)
+    if healthy:
+        return True, "恢复" if state["status"] == "unhealthy" else ""
+    if state["status"] == "unhealthy":
+        return False, ""
+    immediate = (not checks["database"][0] or state["pending_kind"] == "故障"
+                 or (not heartbeat[0] and heartbeat[1].startswith("后台任务或轮询停止")))
+    if immediate or (previous is not None and 180 <= now - previous <= 720):
+        return False, "故障"
+    state["observed_at"] = previous if previous is not None and 0 <= now - previous < 180 else now
+    return False, ""
+
+
 def _success_state(state: dict, healthy: bool, kind: str, now: float) -> dict:
     updated = dict(state)
     updated["status"] = "healthy" if healthy else "unhealthy"
@@ -493,13 +536,22 @@ def _run(args: argparse.Namespace, root: Path, env: dict[str, str], token: str) 
         "database": check_database(db_path),
         "logs": check_logs(log_path, window_sec, threshold)[:2],
     }
+    heartbeat = check_heartbeat(db_path.parent / "cxbot.heartbeat")
+    if not heartbeat[0]:
+        checks["service"] = False, checks["service"][1] + "；" + heartbeat[1]
     healthy = all(item[0] for item in checks.values())
     now = time.time()
     state, state_error = _read_alert_state(state_path)
-    kind = "" if state_error else plan_notice(healthy, state, now, repeat_sec)
+    quiet = env.get("HEALTH_QUIET", "0").strip() == "1"
+    if quiet and not state_error:
+        healthy, kind = quiet_notice(checks, heartbeat, state, now)
+    else:
+        kind = "" if state_error else plan_notice(healthy, state, now, repeat_sec)
     should_notify = bool(kind)
     report = {
         "healthy": healthy,
+        "quiet": quiet,
+        "heartbeat": {"ok": heartbeat[0], "detail": heartbeat[1]},
         "time": datetime.fromtimestamp(now, BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
         "service": {"ok": checks["service"][0], "detail": checks["service"][1]},
         "database": {"ok": checks["database"][0], "detail": checks["database"][1]},

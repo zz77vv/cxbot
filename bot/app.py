@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import tempfile
+from pathlib import Path
 import signal
 import sys
 import time
@@ -18,7 +20,7 @@ from .db import Database
 from .handlers import register_handlers, sync_admin_menu
 from .hw import HWService
 from .jr import JRService
-from .logging_setup import setup_logging
+from .logging_setup import exception_summary, setup_logging
 from .login import LoginService
 from .ocr import OCRService
 from .targets import HW
@@ -68,6 +70,7 @@ class BotApp:
         self.stop_event = asyncio.Event()
         self._bg_tasks: set[asyncio.Task] = set()
         self._initialized = False
+        self._failed_workers = 0
 
         register_handlers(self.application, self)
 
@@ -118,14 +121,54 @@ class BotApp:
         if bot_key == HW.key and value > 0:
             self.hw.clear_insufficient(phone)
 
+    async def _supervise(self, factory, name, delays=(5, 20, 60)):
+        failures = 0
+        while self.accepting and not self.pool.stopping:
+            started = time.monotonic()
+            try:
+                await factory()
+                if not self.accepting or self.pool.stopping:
+                    return
+                raise RuntimeError("unexpected exit")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if time.monotonic() - started >= 600:
+                    failures = 0
+                if failures >= len(delays):
+                    raise
+                log.warning("后台任务重试 task=%s delay=%s %s", name, delays[failures], exception_summary(exc))
+                await asyncio.sleep(delays[failures])
+                failures += 1
+
+    def _write_heartbeat(self):
+        path = self.cfg.database.parent / "cxbot.heartbeat"
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+            tmp.write(str(self._failed_workers + int(not self.application.updater.running)))
+        try:
+            Path(tmp.name).replace(path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+    async def _heartbeat_loop(self):
+        while self.accepting:
+            await asyncio.to_thread(self._write_heartbeat)
+            await asyncio.sleep(30)
+
     def _spawn(self, coro, *, name: str) -> asyncio.Task:
         task = asyncio.create_task(coro, name=name)
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        def _done(t: asyncio.Task) -> None:
+            self._bg_tasks.discard(t)
+            exc = None if t.cancelled() else t.exception()
+            if self.accepting:
+                self._failed_workers += 1
+                log.error("后台任务停止 task=%s %s", name, exception_summary(exc) if exc else "stopped")
+        task.add_done_callback(_done)
         return task
 
     def _on_account_enrolled(self) -> None:
-        self.checkins.ensure_scheduled(self._spawn)
+        self.checkins.ensure_scheduled(self._spawn, supervise=self._supervise)
 
     async def _cache_purge_loop(self) -> None:
         while not self.pool.stopping:
@@ -156,11 +199,15 @@ class BotApp:
             await self.application.start()
             await self.application.updater.start_polling(drop_pending_updates=False)
 
-            self.checkins.ensure_scheduled(self._spawn)
-            self._spawn(self.pool.monitor_loop(), name="account-monitor")
-            self._spawn(self.login.cleanup_loop(), name="login-cleanup")
-            self._spawn(self._cache_purge_loop(), name="cache-purge")
-            self._spawn(self.jr.preverify_loop(), name="jr-preverify")
+            self.checkins.ensure_scheduled(self._spawn, supervise=self._supervise)
+            for name, factory in (
+                ("account-monitor", self.pool.monitor_loop),
+                ("login-cleanup", self.login.cleanup_loop),
+                ("cache-purge", self._cache_purge_loop),
+                ("jr-preverify", self.jr.preverify_loop),
+                ("heartbeat", self._heartbeat_loop),
+            ):
+                self._spawn(self._supervise(factory, name), name=name)
             log.info("cxbot v3 启动完成，已加载协议号: %d", len(self.pool.accounts))
 
             loop = asyncio.get_running_loop()
@@ -180,47 +227,46 @@ class BotApp:
             await self.close()
 
     async def close(self) -> None:
-        # 1. 停止接收新请求并停止轮询
         self.accepting = False
-        if self._initialized and self.application.updater and self.application.updater.running:
-            try:
-                await asyncio.wait_for(self.application.updater.stop(), self.cfg.shutdown_timeout)
-            except Exception as exc:
-                log.warning("停止轮询异常", exc_info=exc)
+        # 给 systemd 的 120 秒停止上限留出余量。各步骤共享总预算。
+        limit = min(self.cfg.shutdown_timeout, 20.0)
+        deadline = time.monotonic() + min(90.0, 4 * limit)
 
-        # 2. 等待在途查询/签到请求自然结束，避免直接断库导致中断
-        in_flight = tuple(self.active_requests.keys())
-        if in_flight:
-            log.info("等待 %d 个在途请求完成…", len(in_flight))
-            _, pending = await asyncio.wait(in_flight, timeout=self.cfg.shutdown_timeout)
-            for task in pending:
+        async def run_step(name, action, slots):
+            budget = max(0.0, min(limit, (deadline - time.monotonic()) / slots))
+            task = asyncio.create_task(action())
+            done, _ = await asyncio.wait({task}, timeout=budget)
+            if not done:
+                log.warning("关闭超时 step=%s", name)
                 task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            elif not task.cancelled() and task.exception():
+                log.warning("关闭异常 step=%s %s", name, exception_summary(task.exception()))
 
-        # 3. 取消后台循环任务
+        if self._initialized and self.application.updater and self.application.updater.running:
+            await run_step("polling", self.application.updater.stop, 5)
+
+        pending = set(self.active_requests)
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=limit)
         self.pool.stopping = True
-        for task in tuple(self._bg_tasks):
+        pending.update(self._bg_tasks)
+        for task in pending:
             task.cancel()
-        if self._bg_tasks:
-            await asyncio.gather(*tuple(self._bg_tasks), return_exceptions=True)
+        if pending:
+            _, stuck = await asyncio.wait(pending, timeout=min(5.0, limit / 2))
+            if stuck:
+                log.warning("取消等待超时 count=%d", len(stuck))
 
-        # 4. 关闭 Bot 与底层资源
+        steps = []
         if self._initialized:
-            for step in (
-                lambda: self.application.stop() if self.application.running else asyncio.sleep(0),
-                self.application.shutdown,
-            ):
-                try:
-                    await asyncio.wait_for(step(), self.cfg.shutdown_timeout)
-                except Exception as exc:
-                    log.warning("关闭 Bot 阶段异常", exc_info=exc)
-
-        for closer in (self.login.close, self.ocr.close, self.pool.close, self.db.close):
-            try:
-                await closer()
-            except Exception as exc:
-                log.warning("释放资源异常", exc_info=exc)
+            if self.application.running:
+                steps.append(("application", self.application.stop))
+            steps.append(("telegram", self.application.shutdown))
+        steps.extend([("login", self.login.close), ("ocr", self.ocr.close),
+                      ("pool", self.pool.close), ("database", self.db.close)])
+        for i, (name, action) in enumerate(steps):
+            await run_step(name, action, len(steps) - i)
 
 
 def main() -> None:

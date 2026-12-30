@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import uuid
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -65,8 +66,8 @@ async def _cache_keys(db: Database) -> set[str]:
 async def test_expired_file_uses_expiry_grace_not_mtime(tmp_path, clock):
     """单次清理中，刚过期（含恰好到达宽限边界）保留，超过边界才删。"""
     cache = tmp_path / "cache"
-    within = _file(cache / "within" / "result.bin", mtime=NOW - 10_000)
-    beyond = _file(cache / "beyond" / "result.bin", mtime=NOW)  # 新鲜 mtime 不延长过期引用
+    within = _file(cache / uuid.uuid4().hex / "result.bin", mtime=NOW - 10_000)
+    beyond = _file(cache / uuid.uuid4().hex / "result.bin", mtime=NOW)  # 新鲜 mtime 不延长过期引用
 
     async with _opened_db(tmp_path) as db:
         await _insert_file_row(db, "jr:within", within, NOW - GRACE)
@@ -85,7 +86,7 @@ async def test_repeated_purges_keep_expired_file_until_expiry_grace(tmp_path, cl
     """周期清理不能因过期行被删而改用 mtime，提前删掉仍在 expires_at 宽限期内的文件。"""
     cache = tmp_path / "cache"
     ttl = 300.0
-    path = _file(cache / "scheduled" / "result.bin", mtime=NOW)
+    path = _file(cache / uuid.uuid4().hex / "result.bin", mtime=NOW)
     async with _opened_db(tmp_path) as db:
         await db.set_cache(
             "jr:scheduled",
@@ -114,7 +115,7 @@ async def test_repeated_purges_keep_expired_file_until_expiry_grace(tmp_path, cl
 async def test_request_holding_expired_cache_path_survives_grace(tmp_path, clock):
     """请求到期前拿到文件路径；到期后清理保留宽限期，超过宽限期后再清可删。"""
     cache = tmp_path / "cache"
-    path = _file(cache / "inflight" / "result.bin", b"download-me", mtime=NOW)
+    path = _file(cache / uuid.uuid4().hex / "result.bin", b"download-me", mtime=NOW)
     ttl = 120.0
     expiry = NOW + ttl
 
@@ -145,8 +146,8 @@ async def test_request_holding_expired_cache_path_survives_grace(tmp_path, clock
 
 async def test_orphan_files_use_mtime_grace(tmp_path, clock):
     cache = tmp_path / "cache"
-    young = _file(cache / "young" / "partial-result.bin", mtime=NOW - GRACE)
-    old = _file(cache / "old" / "uncached-result.bin", mtime=NOW - GRACE - 1)
+    young = _file(cache / uuid.uuid4().hex / "result.txt", mtime=NOW - GRACE)
+    old = _file(cache / uuid.uuid4().hex / "hw_result.txt", mtime=NOW - GRACE - 1)
 
     async with _opened_db(tmp_path) as db:
         deleted = await db.purge_expired_cache(cache, orphan_grace_seconds=GRACE)
@@ -187,9 +188,10 @@ async def test_symlink_entries_and_external_targets_are_not_deleted(tmp_path, cl
     cache.mkdir()
     outside_file = _file(tmp_path / "outside" / "target.bin", mtime=NOW - 10_000)
     outside_dir = tmp_path / "outside-dir"
-    outside_in_dir = _file(outside_dir / "nested" / "target.bin", mtime=NOW - 10_000)
-    file_link = cache / "link-to-file.bin"
-    dir_link = cache / "link-to-dir"
+    outside_in_dir = _file(outside_dir / "result.bin", mtime=NOW - 10_000)
+    file_link = cache / uuid.uuid4().hex / "result.txt"
+    file_link.parent.mkdir()
+    dir_link = cache / uuid.uuid4().hex
     _symlink_or_skip(file_link, outside_file)
     _symlink_or_skip(dir_link, outside_dir, directory=True)
 
@@ -211,28 +213,34 @@ async def test_symlink_entries_and_external_targets_are_not_deleted(tmp_path, cl
         assert outside_in_dir.read_bytes() == b"cached-data"
 
 
-async def test_nested_directories_are_pruned_only_inside_cache(tmp_path, clock):
+async def test_only_generated_paths_are_pruned(tmp_path, clock):
     cache = tmp_path / "cache"
-    deep_old = _file(cache / "a" / "b" / "c" / "old.bin", mtime=NOW - GRACE - 1)
-    sibling_old = _file(cache / "a" / "keep" / "old.bin", mtime=NOW - GRACE - 1)
-    sibling_young = _file(cache / "a" / "keep" / "young.bin", mtime=NOW - GRACE)
-    neighbor = _file(cache.parent / "neighbor" / "old.bin", mtime=NOW - GRACE - 1)
-
+    folder = cache / uuid.uuid4().hex
+    old = NOW - GRACE - 1
+    owned = _file(folder / "result.txt", mtime=old)
+    other = _file(cache / uuid.uuid4().hex / "result.bin", mtime=old)
+    keep = [_file(p, mtime=old) for p in (
+        folder / "notes.txt", folder / "nested" / "result.bin", cache / "main.py",
+        cache / "docs" / "result.txt", cache / "result.bin", tmp_path / "neighbor.bin",
+    )]
     async with _opened_db(tmp_path) as db:
-        deleted = await db.purge_expired_cache(cache, orphan_grace_seconds=GRACE)
+        for i, path in enumerate(keep):
+            await _insert_file_row(db, f"jr:foreign{i}", path, old)
+        assert await db.purge_expired_cache(cache, orphan_grace_seconds=GRACE) == 2
+        assert not owned.exists() and not other.parent.exists()
+        assert all(p.is_file() for p in keep)
 
-        assert deleted == 2
-        assert not deep_old.exists() and not sibling_old.exists()
-        assert not (cache / "a" / "b").exists()
-        assert not (cache / "a" / "b" / "c").exists()
-        assert cache.is_dir() and (cache / "a").is_dir() and (cache / "a" / "keep").is_dir()
-        assert sibling_young.is_file()
-        assert neighbor.is_file() and neighbor.parent.is_dir()
+
+async def test_unsafe_root_is_ignored(tmp_path, clock):
+    root = tmp_path / "bot"
+    path = _file(root / uuid.uuid4().hex / "result.bin", mtime=NOW - 10000)
+    assert db_module._cleanup_cache_files_sync(root, {path: 1}, set()) == 0
+    assert path.is_file()
 
 
 async def test_active_row_protects_file_also_referenced_by_expired_row(tmp_path, clock):
     cache = tmp_path / "cache"
-    shared = _file(cache / "shared" / "result.bin", mtime=NOW - 10_000)
+    shared = _file(cache / uuid.uuid4().hex / "result.bin", mtime=NOW - 10_000)
     active_expiry = NOW + 500
 
     async with _opened_db(tmp_path) as db:
@@ -251,8 +259,8 @@ async def test_active_row_protects_file_also_referenced_by_expired_row(tmp_path,
 
 async def test_multiple_expired_rows_for_same_path_use_latest_expiry(tmp_path, clock):
     cache = tmp_path / "cache"
-    retained = _file(cache / "shared-retained" / "result.bin", mtime=NOW - 10_000)
-    removed = _file(cache / "shared-removed" / "result.bin", mtime=NOW - 10_000)
+    retained = _file(cache / uuid.uuid4().hex / "result.bin", mtime=NOW - 10_000)
+    removed = _file(cache / uuid.uuid4().hex / "result.bin", mtime=NOW - 10_000)
     async with _opened_db(tmp_path) as db:
         # 两行的过期时刻不同：共享文件必须按较晚的 expires_at 保留。
         await _insert_file_row(db, "jr:retained-old", retained, NOW - 500)

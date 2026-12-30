@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import time
@@ -21,6 +22,31 @@ from .db import Database
 from .logging_setup import exception_summary, phone_tail
 
 log = logging.getLogger(__name__)
+
+
+def _transport_alive(client: Any) -> bool:
+    """检查 Telethon 传输层是否真的在线。
+
+    Telethon 的 ``is_connected()`` 只反映 ``_user_connected`` 标志：连接中途断开、
+    后台自动重连反复失败时它仍可能返回 True，而 ``is_user_authorized()`` 又会返回
+    首次成功后的缓存值，监控循环因此会把死连接一直当作在线。真实客户端额外检查
+    sender 的传输状态；测试替身没有 ``_sender`` 时按原逻辑视为在线。
+    """
+    sender = getattr(client, "_sender", None)
+    checker = getattr(sender, "_transport_connected", None)
+    if not callable(checker):
+        # 真实 Telethon 缺少私有探活接口时按不可信处理，避免退回“误判在线”；
+        # 测试替身没有 _sender 时保持宽松。
+        return sender is None and not isinstance(client, TelegramClient)
+    try:
+        return bool(checker())
+    except Exception:
+        return False
+
+
+def _can_rebuild(client: Any) -> bool:
+    """真实客户端或带 Telethon sender 的测试替身才允许重建。"""
+    return isinstance(client, TelegramClient) or getattr(client, "_sender", None) is not None
 
 
 class AccountState(StrEnum):
@@ -253,27 +279,178 @@ class UserbotPool:
         now = time.time()
         return any(acc.flood_until > now for acc in self.accounts.values())
 
+    async def _shutdown_client(
+        self,
+        account: Account,
+        client: Any,
+        timeout: float,
+        label: str = "断开旧协议号客户端",
+    ) -> None:
+        """真正等旧客户端清理完；Telethon 的 disconnect() 返回 shield，超时前要拿住内部清理。"""
+        if client is None:
+            return
+        try:
+            if isinstance(client, TelegramClient):
+                await asyncio.wait_for(client._disconnect_coro(), timeout)
+            else:
+                result = client.disconnect()
+                if inspect.isawaitable(result):
+                    await asyncio.wait_for(result, timeout)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling() > 0:
+                raise
+            log.warning(
+                "%s被取消 phone_tail=%s",
+                label,
+                phone_tail(account.phone),
+            )
+        except TimeoutError:
+            log.warning(
+                "%s超时 phone_tail=%s", label, phone_tail(account.phone)
+            )
+        except Exception as exc:
+            log.warning(
+                "%s失败 phone_tail=%s %s",
+                label,
+                phone_tail(account.phone),
+                exception_summary(exc),
+            )
+
+    async def _rebuild_client(self, account: Account, timeout: float) -> None:
+        """丢弃卡死的 Telethon 客户端，用磁盘上的 Session 新建一个。"""
+        if self.stopping:
+            raise ConnectionError("pool_stopping")
+        old = account.client
+        if old is not None:
+            await self._shutdown_client(account, old, timeout)
+            try:
+                close = getattr(getattr(old, "session", None), "close", None)
+                if callable(close):
+                    close()
+            except Exception as exc:
+                log.warning(
+                    "关闭旧协议号 Session 失败 phone_tail=%s %s",
+                    phone_tail(account.phone),
+                    exception_summary(exc),
+                )
+        account.client = None
+        if self.stopping:
+            raise ConnectionError("pool_stopping")
+        account.client = self._factory(account.session_path)
+
+    async def _ensure_connected(self, account: Account, timeout: float) -> None:
+        """保证协议号有可用的真实传输连接；卡死或重连失败时重建客户端。"""
+        if self.stopping:
+            raise ConnectionError("pool_stopping")
+        client = account.client
+        if client is None:
+            raise ConnectionError("telegram_client_missing")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, timeout)
+
+        async def _wait(factory):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
+            return await asyncio.wait_for(factory(), remaining)
+
+        async def _connect(client) -> None:
+            try:
+                await _wait(client.connect)
+                # Telethon 1.42 的 connect() 不会清理旧 sender 上残留的
+                # keepalive ping 状态。新连接刚建立时不可能有在途 ping，
+                # 清掉遗留值，避免下一个 keepalive 周期立刻触发断线。
+                sender = getattr(client, "_sender", None)
+                if sender is not None and hasattr(sender, "_ping"):
+                    sender._ping = None
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling() > 0:
+                    raise
+                raise ConnectionError("telethon_connect_cancelled") from None
+
+        async def _rebuild() -> None:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
+            log.warning(
+                "协议号连接异常，重建客户端 phone_tail=%s",
+                phone_tail(account.phone),
+            )
+            await self._rebuild_client(account, min(5.0, remaining))
+
+        rebuilt = False
+        if client.is_connected() and not _transport_alive(client):
+            if not _can_rebuild(client):
+                raise ConnectionError("telegram_transport_not_alive")
+            await _rebuild()
+            rebuilt = True
+            client = account.client
+        if not client.is_connected():
+            sender = getattr(client, "_sender", None)
+            stale_runtime = (
+                getattr(client, "_updates_handle", None) is not None
+                or getattr(sender, "_ping", None) is not None
+            )
+            if stale_runtime and _can_rebuild(client):
+                # sender 掉线不会取消 client 的 update loop，也不会重置
+                # _ping。复用这样的 client 会留下孤儿 update loop，并在
+                # 15 分钟后撞 MessageBox；直接丢弃并用 Session 重建。
+                await _rebuild()
+                rebuilt = True
+                client = account.client
+                await _connect(client)
+            else:
+                try:
+                    await _connect(client)
+                except Exception:
+                    if rebuilt or not _can_rebuild(client):
+                        raise
+                    await _rebuild()
+                    rebuilt = True
+                    client = account.client
+                    await _connect(client)
+        if not _transport_alive(account.client):
+            if rebuilt or not _can_rebuild(account.client):
+                raise ConnectionError("telegram_transport_not_alive")
+            await _rebuild()
+            client = account.client
+            await _connect(client)
+            if not _transport_alive(client):
+                raise ConnectionError("telegram_transport_not_alive")
+
     async def refresh(self, account: Account, *, reconnect: bool = False) -> AccountState:
-        async with account.lock, self.rpc_sem:
-            if account.client is None:
-                account.state = AccountState.ERROR
-                return account.state
+        async with account.lock:
             if account.flood_until > time.time():
                 account.state = AccountState.UNAVAILABLE
                 return account.state
             try:
-                if not account.client.is_connected():
-                    account.state = AccountState.OFFLINE
-                    if not reconnect:
-                        return account.state
-                    await asyncio.wait_for(account.client.connect(), self.cfg.reply_timeout)
-                authorized = await asyncio.wait_for(
-                    account.client.is_user_authorized(), self.cfg.reply_timeout
-                )
+                async with asyncio.timeout(self.cfg.reply_timeout):
+                    if account.client is None:
+                        account.state = AccountState.ERROR
+                        if not reconnect:
+                            return account.state
+                        account.client = self._factory(account.session_path)
+                    if not account.client.is_connected() or not _transport_alive(account.client):
+                        account.state = AccountState.OFFLINE
+                        if not reconnect:
+                            return account.state
+                        await self._ensure_connected(account, self.cfg.reply_timeout)
+                    async with self.rpc_sem:
+                        authorized = await account.client.is_user_authorized()
                 account.state = AccountState.ONLINE if authorized else AccountState.UNAUTHORIZED
                 account.error_type = ""
             except asyncio.CancelledError:
-                raise
+                task = asyncio.current_task()
+                if task is not None and task.cancelling() > 0:
+                    raise
+                account.state = AccountState.ERROR
+                account.error_type = "CancelledError"
+                log.warning(
+                    "协议号连接检查被取消 phone_tail=%s",
+                    phone_tail(account.phone),
+                )
             except FloodWaitError as exc:
                 await self.mark_flood_wait(account, exc.seconds)
             except Exception as exc:
@@ -302,10 +479,10 @@ class UserbotPool:
             if not account.client:
                 account.state = AccountState.OFFLINE
                 raise AccountUnavailable("account_disconnected")
-            if not account.client.is_connected():
+            if not account.client.is_connected() or not _transport_alive(account.client):
                 try:
-                    await asyncio.wait_for(
-                        account.client.connect(), min(10.0, self.cfg.reply_timeout)
+                    await self._ensure_connected(
+                        account, min(10.0, self.cfg.reply_timeout)
                     )
                 except Exception:
                     account.state = AccountState.OFFLINE
@@ -330,26 +507,59 @@ class UserbotPool:
 
     async def monitor_loop(self) -> None:
         while not self.stopping:
-            await asyncio.sleep(self.cfg.reconnect_interval)
-            await asyncio.gather(
-                *(self.refresh(acc, reconnect=True) for acc in tuple(self.accounts.values()))
-            )
+            try:
+                await asyncio.sleep(self.cfg.reconnect_interval)
+                accounts = tuple(self.accounts.values())
+                results = await asyncio.gather(
+                    *(self.refresh(acc, reconnect=True) for acc in accounts),
+                    return_exceptions=True,
+                )
+                for acc, result in zip(accounts, results):
+                    if isinstance(result, asyncio.CancelledError):
+                        task = asyncio.current_task()
+                        if task is not None and task.cancelling() > 0:
+                            raise result
+                        log.warning(
+                            "协议号监控取消异常 phone_tail=%s",
+                            phone_tail(acc.phone),
+                        )
+                        continue
+                    if isinstance(result, Exception):
+                        log.warning(
+                            "协议号监控异常 phone_tail=%s %s",
+                            phone_tail(acc.phone),
+                            exception_summary(result),
+                        )
+                        continue
+                    if isinstance(result, BaseException):
+                        raise result
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("协议号监控周期异常 %s", exception_summary(exc))
 
     async def close(self) -> None:
         self.stopping = True
 
         async def _disconnect(acc: Account):
-            if acc.client is None:
-                return
-            try:
-                async with self.rpc_sem:
-                    await asyncio.wait_for(acc.client.disconnect(), self.cfg.reply_timeout)
-            except Exception as exc:
-                log.warning(
-                    "断开协议号失败 phone_tail=%s %s",
-                    phone_tail(acc.phone),
-                    exception_summary(exc),
+            async with acc.lock:
+                client = acc.client
+                if client is None:
+                    return
+                await self._shutdown_client(
+                    acc, client, self.cfg.reply_timeout, label="断开协议号"
                 )
-            acc.state = AccountState.OFFLINE
+                try:
+                    close = getattr(getattr(client, "session", None), "close", None)
+                    if callable(close):
+                        close()
+                except Exception as exc:
+                    log.warning(
+                        "关闭协议号 Session 失败 phone_tail=%s %s",
+                        phone_tail(acc.phone),
+                        exception_summary(exc),
+                    )
+                acc.client = None
+                acc.state = AccountState.OFFLINE
 
         await asyncio.gather(*(_disconnect(a) for a in tuple(self.accounts.values())))

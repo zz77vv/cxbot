@@ -8,6 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+CACHE_NAMES = {"cache", ".jr_cache_files"}
+
+
 class ConfigError(ValueError):
     """配置缺失或格式无效。"""
 
@@ -120,10 +123,16 @@ class Config:
             shutdown_timeout=pos("SHUTDOWN_TIMEOUT", 20.0, float),
         )
 
-        # 确保缓存目录不会误删数据库/Session/日志
-        for protected in (cfg.database, cfg.sessions_dir, cfg.log_file):
-            if protected == cfg.cache_dir or cfg.cache_dir in protected.parents:
-                raise ConfigError("CACHE_DIR 不得包含数据库、Session 或日志目录")
-        if cfg.cache_dir == base or cfg.cache_dir in base.parents:
-            raise ConfigError("CACHE_DIR 必须为独立子目录")
+        raw_cache = Path(env.get("CACHE_DIR", "cache").strip()).expanduser()
+        cache = cfg.cache_dir
+        if ((base / raw_cache).is_symlink() or cache.name not in CACHE_NAMES
+                or cache.parent not in {base, cfg.database.parent.parent}
+                or (cache.exists() and not cache.is_dir())):
+            raise ConfigError("CACHE_DIR 必须是项目根目录或数据目录同级下的独立 cache 或 .jr_cache_files 目录，不能是链接")
+        for protected in (base, cfg.database, cfg.sessions_dir, cfg.log_file):
+            if protected == cache or cache in protected.parents:
+                raise ConfigError("CACHE_DIR 不得包含项目、数据库、Session 或日志")
+        for directory in (cfg.database.parent, cfg.sessions_dir, cfg.log_file.parent):
+            if directory != base and cache.is_relative_to(directory):
+                raise ConfigError("CACHE_DIR 不得位于数据、Session 或日志目录内")
         return cfg

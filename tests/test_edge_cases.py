@@ -350,6 +350,7 @@ def test_healthcheck_dry_run_reports_without_sending_or_persisting(tmp_path, mon
     state_path = tmp_path / "state" / "alert_state.json"
     monkeypatch.setenv("HEALTH_STATE_PATH", str(state_path))
     monkeypatch.setenv("HEALTH_ALERT_REPEAT_SEC", "3600")
+    monkeypatch.setattr(hc, "check_heartbeat", lambda path: (True, "ok"))
     monkeypatch.setattr(hc, "check_service", lambda service: (True, "active"))
     monkeypatch.setattr(hc, "check_database", lambda path: (True, "ok"))
     monkeypatch.setattr("sys.argv", ["healthcheck.py", "--project-root", str(tmp_path), "--dry-run"])
@@ -390,6 +391,7 @@ def test_healthcheck_failed_failure_alert_clears_without_false_recovery(tmp_path
     monkeypatch.setenv("ADMIN_ID", "100")
     monkeypatch.setenv("HEALTH_STATE_PATH", str(state_path))
     monkeypatch.setenv("HEALTH_ALERT_REPEAT_SEC", "3600")
+    monkeypatch.setattr(hc, "check_heartbeat", lambda path: (True, "ok"))
     monkeypatch.setattr(hc, "check_service", lambda service: (True, "active"))
     monkeypatch.setattr(hc, "check_database", lambda path: (True, "ok"))
     monkeypatch.setattr("sys.argv", ["healthcheck.py", "--project-root", str(tmp_path)])

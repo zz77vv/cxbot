@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
+import stat
 import re
 import sqlite3
 import time
@@ -12,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiosqlite
+
+from .config import CACHE_NAMES
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 
@@ -24,6 +28,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     jr_membership_checked_at REAL NOT NULL DEFAULT 0,
     jr_membership_epoch INTEGER NOT NULL DEFAULT 0,
     jr_preverify_date TEXT NOT NULL DEFAULT '',
+    jr_banned INTEGER NOT NULL DEFAULT 0,
+    jr_banned_at REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0
 );
 
@@ -87,61 +93,51 @@ def _cleanup_cache_files_sync(
     active: set[Path],
     orphan_grace_seconds: float = 3600.0,
 ) -> int:
-    if not cache_dir.is_dir():
+    # 只遍历直接子目录，数据库路径仅用来查询到期时间，不作为删除目标。
+    if (cache_dir.name not in CACHE_NAMES or cache_dir.is_symlink()
+            or not cache_dir.is_dir() or cache_dir.resolve() != cache_dir.absolute()):
         return 0
-    deleted = 0
     base = cache_dir.resolve()
     now = time.time()
-    explicit: dict[Path, float] = {}
-    candidate_items = candidates.items() if isinstance(candidates, dict) else ((p, 0.0) for p in candidates)
-    for candidate, expires_at in candidate_items:
-        try:
-            if candidate.is_symlink():
-                continue
-            resolved = candidate.resolve()
-            if resolved.is_relative_to(base) and resolved.is_file():
-                explicit[resolved] = max(float(expires_at), explicit.get(resolved, 0.0))
-        except OSError:
+    grace = max(0.0, orphan_grace_seconds)
+    expiry = candidates if isinstance(candidates, dict) else dict.fromkeys(candidates, 0.0)
+    deleted = 0
+    for folder in base.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", folder.name):
             continue
-    try:
-        scanned = {
-            path.resolve()
-            for path in base.rglob("*")
-            if path.is_file() and not path.is_symlink()
-        }
-    except OSError:
-        scanned = set()
-    removed_parents: set[Path] = set()
-    for resolved in set(explicit) | scanned:
-        if resolved in active or not resolved.is_relative_to(base):
-            continue
+        fd = None
         try:
-            if resolved.is_symlink() or not resolved.is_file():
+            if folder.is_symlink() or not folder.is_dir() or folder.resolve() != folder:
                 continue
-            # 过期缓存文件按 expires_at 保留宽限期：请求可能刚在到期前读到路径，
-            # 正要在发送前打开文件；不能仅因数据库行被删就立即 unlink。
-            # 无主文件（部分结果、TTL=0、取消、换键覆盖）按 mtime 保留同样的宽限期。
-            grace = max(0.0, orphan_grace_seconds)
-            if resolved in explicit:
-                if now - explicit[resolved] <= grace:
+            # Linux 以目录描述符为锚，检查和删除期间不跟随被替换的目录链接。
+            if os.name == "posix":
+                fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            removed = False
+            for name in ("result.bin", "result.txt", "hw_result.txt"):
+                path = folder / name
+                if path in active:
                     continue
-            elif now - resolved.stat().st_mtime <= grace:
-                continue
-            resolved.unlink()
-            deleted += 1
-            removed_parents.add(resolved.parent)
+                try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False) if fd is not None else path.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        continue
+                    if not now - expiry.get(path, info.st_mtime) > grace:
+                        continue
+                    if fd is not None:
+                        os.unlink(name, dir_fd=fd)
+                    else:
+                        path.unlink()
+                    deleted += 1
+                    removed = True
+                except OSError:
+                    continue
+            if removed:
+                folder.rmdir()  # 仅删除本轮清空的单层目录
         except OSError:
-            pass
-    # 只尝试删除已清理文件所在目录，绝不触碰无关/未知文件。
-    for parent in sorted(removed_parents, key=lambda p: len(p.parts), reverse=True):
-        while parent == base or base in parent.parents:
-            if parent == base:
-                break
-            try:
-                parent.rmdir()
-            except OSError:
-                break
-            parent = parent.parent
+            continue
+        finally:
+            if fd is not None:
+                os.close(fd)
     return deleted
 
 
@@ -175,6 +171,14 @@ class Database:
         if "jr_membership_epoch" not in cols:
             await self.conn.execute(
                 "ALTER TABLE accounts ADD COLUMN jr_membership_epoch INTEGER NOT NULL DEFAULT 0"
+            )
+        if "jr_banned" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE accounts ADD COLUMN jr_banned INTEGER NOT NULL DEFAULT 0"
+            )
+        if "jr_banned_at" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE accounts ADD COLUMN jr_banned_at REAL NOT NULL DEFAULT 0"
             )
         return self
 
@@ -233,6 +237,8 @@ class Database:
                 "jr_membership_checked_at": 0.0,
                 "jr_membership_epoch": 0,
                 "jr_preverify_date": "",
+                "jr_banned": 0,
+                "jr_banned_at": 0.0,
             }
         return dict(row)
 
@@ -379,6 +385,53 @@ class Database:
                 """,
                 (phone, target_day, now),
             )
+
+    async def set_jr_banned(self, phone: str, banned: bool = True) -> None:
+        now = time.time()
+        async with self.tx() as c:
+            if banned:
+                await c.execute(
+                    """
+                    INSERT INTO accounts(phone, jr_banned, jr_banned_at, updated_at)
+                    VALUES(?, 1, ?, ?)
+                    ON CONFLICT(phone) DO UPDATE SET
+                        jr_banned = 1,
+                        jr_banned_at = CASE WHEN jr_banned_at > 0 THEN jr_banned_at ELSE excluded.jr_banned_at END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (phone, now, now),
+                )
+            else:
+                await c.execute(
+                    """
+                    INSERT INTO accounts(phone, jr_banned, jr_banned_at, updated_at)
+                    VALUES(?, 0, 0.0, ?)
+                    ON CONFLICT(phone) DO UPDATE SET
+                        jr_banned = 0,
+                        jr_banned_at = 0.0,
+                        updated_at = excluded.updated_at
+                    """,
+                    (phone, now),
+                )
+
+    async def reset_jr_banned(self, phones: list[str] | None = None) -> int:
+        now = time.time()
+        async with self.tx() as c:
+            if phones is None:
+                cur = await c.execute(
+                    "UPDATE accounts SET jr_banned=0, jr_banned_at=0.0, updated_at=?",
+                    (now,),
+                )
+            elif not phones:
+                return 0
+            else:
+                marks = ",".join("?" for _ in phones)
+                cur = await c.execute(
+                    f"UPDATE accounts SET jr_banned=0, jr_banned_at=0.0, updated_at=? "
+                    f"WHERE phone IN ({marks})",
+                    (now, *phones),
+                )
+            return cur.rowcount
 
     # ---------- JR 每日用量 ----------
 

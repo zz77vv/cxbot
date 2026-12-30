@@ -55,6 +55,7 @@ JR_VERIFY_KEYWORDS = ("安全验证", "点击下图", "验证")
 JR_PENDING_KEYWORDS = ("正在查询", "查询中", "请稍候", "请稍等")
 JR_EXPORT_KEYWORDS = ("导出数据",)
 JR_FREE_EXPORT_KEYWORDS = ("免费用户暂不支持导出", "请充值后再使用")
+JR_BANNED_KEYWORDS = ("账户已封禁", "账号已封禁", "已被封禁", "账户被封禁", "账号被封禁")
 
 OCR_MAX_ATTEMPTS = 3
 OCR_MIN_CONFIDENCE = 0.35

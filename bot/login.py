@@ -101,7 +101,7 @@ class LoginService:
                 if code == "invalid_code":
                     return "验证码格式不对，请输入 4-8 位数字验证码，或 /cancel 取消。"
                 await self._drop()
-                return f"登录校验失败（{code}），流程已退出，请重新 /login。"
+                return "登录校验失败，流程已退出，请重新 /login。"
             except Exception as exc:
                 log.warning("登录失败 phase=%s", attempt.phase, exc_info=exc)
                 friendly = {
@@ -125,7 +125,7 @@ class LoginService:
             phone = cleaned.lstrip("+")
             if self.pool.exists(phone):
                 await self._drop()
-                return f"账号 {phone} 已存在，禁止覆盖。可通过 /status 查看。"
+                return f"账号 ****{phone[-4:]} 已存在，禁止覆盖。可通过 /status 查看。"
             attempt.phone = phone
             attempt.client = self.pool.create_login_client()
             await attempt.client.connect()
@@ -162,7 +162,7 @@ class LoginService:
         await self._drop()
         if self.on_enrolled:
             self.on_enrolled()
-        return f"✅ 登录成功！账号 {acc.phone} 已安全保存并上线，已加入自动签到管理。"
+        return f"✅ 登录成功！账号 ****{acc.phone[-4:]} 已安全保存并上线，已加入自动签到管理。"
 
     async def cleanup_loop(self) -> None:
         while not self.pool.stopping:

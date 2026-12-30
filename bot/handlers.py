@@ -36,6 +36,7 @@ COMMANDS = {
     "jr": "巨人查询（支持 /jr+内容 与多行批量）",
     "jrpre": "手动预过全账号巨人验证（可加 force 强制）",
     "jrmem": "查看/重置巨人会员标记（不重置冷却、额度、预验记录）",
+    "jrban": "查看/筛查/重置巨人封禁协议号（支持 check 与 reset）",
     "hw": "核武器私聊查询（支持多行批量）",
     "qd": "手动触发全账号签到",
     "jf": "查询全账号各平台积分",
@@ -52,6 +53,7 @@ STATE_LABELS = {
     "unavailable": "🟡 冷却中",
     "error": "🔴 异常",
     "success": "成功",
+    "claimed": "已领取",
     "skipped": "已跳过",
     "failed": "失败",
     "timeout": "超时",
@@ -125,16 +127,50 @@ def _release_summary(targets, now_mono: float) -> str:
     return "\n".join(lines)
 
 
+def checkin_summary(results):
+    if not results:
+        return "暂无已登录协议号。"
+    labels = {"success": "✅ 本次成功", "previous": "✅ 24小时内已签到",
+              "claimed": "🟢 已领取", "banned": "🚫 已封禁",
+              "timeout": "⏳ 超时", "failed": "❌ 失败",
+              "rate_limited": "⚠️ 限流", "unavailable": "⚪ 不可用"}
+    counts = {}
+    details = []
+    now = time.time()
+    for i, (phone, items) in enumerate(results, 1):
+        details.append(f"\n{i:02d} │ ****{phone[-4:]}")
+        for name, result in items:
+            key = getattr(result, "category", "") or result.status
+            label = labels.get(key, STATE_LABELS.get(key, key))
+            group = counts.setdefault(name, {})
+            group[label] = group.get(label, 0) + 1
+            line = f"{name}：{label}"
+            if result.status in ("claimed", "failed", "timeout", "rate_limited", "unavailable"):
+                line += f"（{result.reason}）"
+            details.append(line)
+            when = getattr(result, "next_check", None)
+            if when and when > now and key in ("claimed", "previous", "success"):
+                hours, mins = divmod(math.ceil((when - now) / 60), 60)
+                details.append(f"  下次检查：{hours}小时{mins}分钟后")
+    lines = [f"📋 手动签到汇总 · {len(results)} 个账号"]
+    for name, group in counts.items():
+        lines.append(f"\n{name}")
+        lines.extend(f"{label}：{n}" for label, n in group.items())
+    return "\n".join(lines + ["\n━━━━ 账号详情 ━━━━"] + details)
+
+
 def register_handlers(application: Application, app) -> None:
     balance_lock = asyncio.Lock()
     hw_batch_lock = asyncio.Lock()
 
     async def admin_only(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not update.effective_chat or update.effective_chat.type != "private":
+            raise ApplicationHandlerStop
         if update.edited_message is not None:
             raise ApplicationHandlerStop
         user = update.effective_user
         if not user or user.id != app.cfg.admin_id:
-            if update.effective_chat and update.effective_chat.type == "private" and update.effective_message:
+            if update.effective_message:
                 try:
                     await update.effective_message.reply_text("⛔ 仅限管理员使用本机器人。")
                 except TelegramError:
@@ -179,6 +215,8 @@ def register_handlers(application: Application, app) -> None:
                 extras: list[str] = []
                 if acc.error_type:
                     extras.append(acc.error_type)
+                if meta.get("jr_banned"):
+                    extras.append("🚫JR已封禁")
                 if acc.flood_until > now:
                     extras.append(f"限流剩{math.ceil(acc.flood_until - now)}s")
                 cd = meta.get("jr_cooldown_until", 0.0)
@@ -198,8 +236,11 @@ def register_handlers(application: Application, app) -> None:
                     lines.append("  最近签到：" + "，".join(ck_by_phone[acc.phone]))
 
             online_cnt = sum(1 for a in accounts if a.state.value == "online")
+            banned_cnt = sum(1 for a in accounts if meta_map.get(a.phone, {}).get("jr_banned"))
             active = app.list_active_requests(exclude_current=True)
-            lines.append(f"\n总账号：{len(accounts)} ｜ 在线：{online_cnt} ｜ 进行中请求：{len(active)}")
+            lines.append(
+                f"\n总账号：{len(accounts)} ｜ 在线：{online_cnt} ｜ JR已封禁：{banned_cnt} ｜ 进行中请求：{len(active)}"
+            )
             if app.jr.preverify_lock.locked():
                 lines.append("🔐 后台状态：巨人预验证进行中")
             if active:
@@ -222,15 +263,7 @@ def register_handlers(application: Application, app) -> None:
             except asyncio.CancelledError:
                 await _mark_cancelled(progress, "🛑 手动签到已取消并释放。")
                 raise
-            lines = ["📋 手动签到汇总"]
-            for phone, items in results:
-                sub = "\n".join(
-                    f"  {name}：{STATE_LABELS.get(r.status, r.status)}（{r.reason}）"
-                    for name, r in items
-                )
-                lines.append(f"{phone}\n{sub}")
-            text = "\n\n".join(lines) if results else "暂无已登录协议号。"
-            chunks = split_text(text)
+            chunks = split_text(checkin_summary(results))
             await safe_edit(progress, chunks[0])
             for chunk in chunks[1:]:
                 await msg.reply_text(chunk)
@@ -492,6 +525,7 @@ def register_handlers(application: Application, app) -> None:
             "cooldown": "🟡 冷却中",
             "unavailable": "⚪ 不可用",
             "failed": "❌ 失败",
+            "banned": "🚫 已封禁",
             "rate_limited": "🔴 限流",
         }
         async with app.track_request("jrpre", "/jrpre 巨人预验证"):
@@ -511,6 +545,13 @@ def register_handlers(application: Application, app) -> None:
             for phone, r in results:
                 label = pre_labels.get(r.status, r.status)
                 lines.append(f"• {phone}：{label}（{r.reason}）")
+            ok_cnt = sum(1 for _, r in results if r.status in ("passed", "already_ok"))
+            ban_cnt = sum(1 for _, r in results if r.status == "banned")
+            skip_cnt = sum(1 for _, r in results if r.status in ("skipped", "cooldown"))
+            fail_cnt = sum(1 for _, r in results if r.status in ("failed", "unavailable", "rate_limited"))
+            lines.append(
+                f"\n统计：正常/免验 {ok_cnt} ｜ 已封禁 {ban_cnt} ｜ 跳过/冷却 {skip_cnt} ｜ 失败/异常 {fail_cnt}"
+            )
             await _deliver_text(update.effective_chat.id, context.bot, editor, "\n".join(lines))
 
     async def on_jrmem(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -572,6 +613,126 @@ def register_handlers(application: Application, app) -> None:
         lines.append("重置：/jrmem reset all  或  /jrmem reset 手机号后四位")
         await send_long(msg, "\n".join(lines))
 
+    async def on_jrban(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        parts = (msg.text or "").split()
+        action = parts[1].casefold() if len(parts) >= 2 else ""
+
+        if action in {"check", "scan", "筛查", "检测"}:
+            if app.jr.preverify_lock.locked():
+                await msg.reply_text("已有巨人预验证/筛查正在进行，请稍候。")
+                return
+            pre_labels = {
+                "passed": "✅ 自动OCR通过",
+                "already_ok": "🟢 当前免验",
+                "skipped": "⏭ 已跳过",
+                "cooldown": "🟡 冷却中",
+                "unavailable": "⚪ 不可用",
+                "failed": "❌ 失败",
+                "banned": "🚫 已封禁",
+                "rate_limited": "🔴 限流",
+            }
+            async with app.track_request("jrban", "/jrban 筛查封禁协议号"):
+                progress = await msg.reply_text(
+                    "🔎 开始向巨人逐号发送探测数据，筛查封禁协议号…"
+                )
+                editor = ProgressEditor(progress)
+                try:
+                    results = await app.jr.preverify_all(force=True, on_progress=editor.update)
+                except asyncio.CancelledError:
+                    await _mark_cancelled(editor, "🛑 封禁筛查已手动取消并释放。")
+                    raise
+                if not results:
+                    await editor.update("暂无已登录协议号。", force=True)
+                    return
+
+                ok_items = [(p, r) for p, r in results if r.status in ("passed", "already_ok")]
+                ban_items = [(p, r) for p, r in results if r.status == "banned"]
+                other_items = [
+                    (p, r) for p, r in results if r.status not in ("passed", "already_ok", "banned")
+                ]
+                lines = ["🔎 巨人协议号封禁筛查结果"]
+                lines.append(f"\n🟢 正常可用（{len(ok_items)}）")
+                if ok_items:
+                    for phone, r in ok_items:
+                        lines.append(f"• {phone}：{pre_labels.get(r.status, r.status)}（{r.reason}）")
+                else:
+                    lines.append("• 无")
+
+                lines.append(f"\n🚫 已封禁（已自动隔离，{len(ban_items)}）")
+                if ban_items:
+                    for phone, r in ban_items:
+                        lines.append(f"• {phone}：{r.reason}")
+                else:
+                    lines.append("• 无")
+
+                if other_items:
+                    lines.append(f"\n⚠️ 其他状态（{len(other_items)}）")
+                    for phone, r in other_items:
+                        lines.append(f"• {phone}：{pre_labels.get(r.status, r.status)}（{r.reason}）")
+
+                lines.append(
+                    f"\n统计：总计 {len(results)} ｜ 正常 {len(ok_items)} ｜ 已封禁 {len(ban_items)} ｜ 其他 {len(other_items)}"
+                )
+                await _deliver_text(update.effective_chat.id, context.bot, editor, "\n".join(lines))
+            return
+
+        meta_map = await app.db.all_account_meta()
+        phones = sorted(set(meta_map) | set(app.pool.accounts))
+
+        if action in {"reset", "重置", "解封"}:
+            selector = parts[2] if len(parts) >= 3 else "all"
+            if selector.casefold() in {"all", "全部", "*"}:
+                count = await app.db.reset_jr_banned(None)
+                await msg.reply_text(
+                    f"♻️ 已清除 {count} 个账号的巨人封禁标记。可发送 /jrban check 重新筛查。"
+                )
+                return
+            if len(selector) < 4 or not selector.isdigit():
+                await msg.reply_text("用法：/jrban reset all 或 /jrban reset 手机号后四位以上")
+                return
+            matches = [p for p in phones if p == selector or p.endswith(selector)]
+            if not matches:
+                await msg.reply_text("未找到匹配的协议号。")
+                return
+            if len(matches) > 1:
+                await msg.reply_text(
+                    "匹配到多个协议号，请使用完整手机号或更长尾号：" + "、".join(matches)
+                )
+                return
+            count = await app.db.reset_jr_banned(matches)
+            await msg.reply_text(
+                f"♻️ 已清除 {matches[0]} 的巨人封禁标记（更新 {count} 条记录）。"
+            )
+            return
+
+        if not phones:
+            await msg.reply_text("暂无协议号。")
+            return
+
+        banned_phones = [p for p in phones if meta_map.get(p, {}).get("jr_banned")]
+        normal_phones = [p for p in phones if not meta_map.get(p, {}).get("jr_banned")]
+        lines = ["🚫 巨人封禁协议号清单"]
+        lines.append(f"\n🚫 已封禁（{len(banned_phones)}）")
+        if banned_phones:
+            for phone in banned_phones:
+                ts = float(meta_map.get(phone, {}).get("jr_banned_at") or 0.0)
+                when = datetime.fromtimestamp(ts, BEIJING_TZ).strftime("%m-%d %H:%M") if ts > 0 else "未知"
+                lines.append(f"• {phone}（检测时间：{when}）")
+        else:
+            lines.append("• 无")
+
+        lines.append(f"\n🟢 正常（{len(normal_phones)}）")
+        if normal_phones:
+            for phone in normal_phones:
+                lines.append(f"• {phone}")
+        else:
+            lines.append("• 无")
+
+        lines.append("\n筛查：/jrban check（逐号发送探测数据并自动隔离封禁号）")
+        lines.append("解封：/jrban reset all  或  /jrban reset 手机号后四位")
+        await send_long(msg, "\n".join(lines))
+
     async def on_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not update.effective_chat or update.effective_chat.type != "private":
             await update.effective_message.reply_text("登录只能在管理员私聊中进行。")
@@ -593,9 +754,17 @@ def register_handlers(application: Application, app) -> None:
             return
         raw = update.message.text or ""
         try:
-            await update.message.delete()
+            deleted = await update.message.delete()
         except TelegramError:
-            pass
+            deleted = False
+        if not deleted:
+            log.warning("登录消息未能删除，已取消登录")
+            await app.login.cancel()
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text="⚠️ 无法删除登录消息，已取消登录。请立即手动删除上一条消息，再用 /login 重试。",
+            )
+            return
         reply = await app.login.submit(raw)
         if reply:
             await context.bot.send_message(chat_id=update.effective_chat.id, text=reply)
@@ -612,6 +781,7 @@ def register_handlers(application: Application, app) -> None:
     application.add_handler(CommandHandler("hw", on_hw, block=False))
     application.add_handler(CommandHandler("jrpre", on_jrpre, block=False))
     application.add_handler(CommandHandler("jrmem", on_jrmem, block=False))
+    application.add_handler(CommandHandler("jrban", on_jrban, block=False))
     application.add_handler(CommandHandler("login", on_login))
     application.add_handler(CommandHandler("cancel", on_cancel))
     # block=False 确保 /jr 全自动验证循环不会阻塞其它命令

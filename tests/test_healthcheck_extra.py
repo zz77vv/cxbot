@@ -50,6 +50,7 @@ def _error_line(hc, ts, text="boom"):
 
 def _run_main(hc, tmp_path, monkeypatch, capsys, *, service=True, database=True, logs=True, extra_args=()):
     monkeypatch.setattr("sys.argv", ["healthcheck.py", "--project-root", str(tmp_path), *extra_args])
+    monkeypatch.setattr(hc, "check_heartbeat", lambda path: (True, "ok"))
     monkeypatch.setattr(hc, "check_service", lambda s: (service, "active" if service else "inactive"))
     monkeypatch.setattr(hc, "check_database", lambda p: (database, "ok" if database else "db bad"))
     monkeypatch.setattr(hc, "check_logs", lambda *a, **k: (logs, "ok" if logs else "log bad", 0 if logs else 3))
@@ -254,6 +255,7 @@ def test_main_invalid_env_number_reports_only_field_and_type(
     clean_env.setenv("HEALTH_STATE_PATH", str(state_path))
     clean_env.setenv(name, bad_value)
     checks = []
+    monkeypatch.setattr(hc, "check_heartbeat", lambda path: (True, "ok"))
     monkeypatch.setattr(hc, "check_service", lambda s: checks.append(s))
     sent = []
     monkeypatch.setattr(hc, "send_admin_message", lambda *a, **k: sent.append(a))
@@ -289,6 +291,7 @@ def test_default_paths_and_lower_bound_numeric_clamps(hc, tmp_path, monkeypatch,
     now = 1_700_000_000.0
     monkeypatch.setattr(hc.time, "time", lambda: now)
     seen = {"service": [], "database": [], "logs": []}
+    monkeypatch.setattr(hc, "check_heartbeat", lambda path: (True, "ok"))
     monkeypatch.setattr(hc, "check_service", lambda s: (seen["service"].append(s) or True, "active"))
     monkeypatch.setattr(hc, "check_database", lambda p: (seen["database"].append(p) or True, "ok"))
     monkeypatch.setattr(hc, "check_logs", lambda p, w, t: (seen["logs"].append((p, w, t)) or False, "bad", t))
@@ -632,6 +635,7 @@ def test_dry_run_is_read_only_even_when_unhealthy_and_redacts_check_details(hc, 
     clean_env.setenv("HEALTH_STATE_PATH", str(state_path))
     sent = []
     monkeypatch.setattr(hc, "send_admin_message", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(hc, "check_heartbeat", lambda path: (True, "ok"))
     monkeypatch.setattr(hc, "check_service", lambda s: (False, "bad " + SECRET + " " + urllib.parse.quote(SECRET, safe="")))
     monkeypatch.setattr(hc, "check_database", lambda p: (True, "ok"))
     monkeypatch.setattr(hc, "check_logs", lambda *a, **k: (False, "bad " + SECRET, 3))

@@ -23,6 +23,7 @@ from .ocr import OCRError, OCRService, extract_captcha_candidates
 from .query_log import QueryTrace, finish_trace, normalize_request_id, query_fingerprint
 from .targets import (
     JR,
+    JR_BANNED_KEYWORDS,
     JR_BUY_AMOUNTS,
     JR_EXPORT_KEYWORDS,
     JR_FREE_COOLDOWN_SECONDS,
@@ -104,7 +105,7 @@ async def _refund_jr_claim(
 
 @dataclass(frozen=True)
 class PreverifyResult:
-    status: str  # passed | already_ok | skipped | cooldown | unavailable | failed | rate_limited
+    status: str  # passed | already_ok | skipped | cooldown | unavailable | failed | rate_limited | banned
     reason: str = ""
 
 
@@ -273,6 +274,8 @@ def classify_message(msg) -> str:
     if getattr(msg, "document", None):
         return "result"
     text = getattr(msg, "text", "") or ""
+    if any(k in text for k in JR_BANNED_KEYWORDS):
+        return "banned"
     if any(k in text for k in ("积分不足", "余额不足", "查询失败")):
         return "failed"
     if (
@@ -395,6 +398,9 @@ class JRService:
                     reasons.add("离线/未授权")
                     continue
                 meta = meta_map.get(acc.phone, {})
+                if meta.get("jr_banned"):
+                    reasons.add("巨人已封禁")
+                    continue
                 membership = meta.get("jr_membership", "unknown")
                 if membership != "member":
                     used = usage_map.get(acc.phone, 0)
@@ -855,6 +861,17 @@ class JRService:
                                 await on_progress(f"⏳ 尾号 {account.phone[-4:]} 触发频率限制({cd_sec}s)，自动切换其他账号…")
                             continue
 
+                        if kind == "banned":
+                            await self.db.set_jr_banned(account.phone, True)
+                            self.balances.invalidate(account.phone, JR.key)
+                            excluded_phones.add(account.phone)
+                            log.warning("协议号已被巨人封禁，已自动隔离 phone_tail=%s", account.phone[-4:])
+                            if on_progress:
+                                await on_progress(
+                                    f"🚫 尾号 {account.phone[-4:]} 已被巨人封禁，已自动隔离并切换其他协议号…"
+                                )
+                            continue
+
                         if kind == "failed":
                             reply_text = getattr(reply, "text", "") or ""
                             if "积分不足" in reply_text or "余额不足" in reply_text:
@@ -995,6 +1012,8 @@ class JRService:
         """对单个协议号执行纯自动 OCR 预过巨人安全验证（不弹私聊、通过即停手不重发查询）。"""
         today = beijing_date()
         meta = await self.db.get_account_meta(account.phone)
+        if not force and meta.get("jr_banned"):
+            return PreverifyResult("banned", "已被巨人封禁")
         if not force and meta.get("jr_membership") == "member":
             return PreverifyResult("skipped", "已确认会员免验")
         if not force and meta.get("jr_preverify_date") == today:
@@ -1013,6 +1032,8 @@ class JRService:
                 live_meta = await self.db.get_account_meta(account.phone)
                 # 取得账号锁后刷新日期：锁内检查、占额和写预验日期必须属于同一北京时间日。
                 today = beijing_date()
+                if not force and live_meta.get("jr_banned"):
+                    return PreverifyResult("banned", "已被巨人封禁")
                 if not force and live_meta.get("jr_membership") == "member":
                     return PreverifyResult("skipped", "已确认会员免验")
                 if not force and live_meta.get("jr_preverify_date") == today:
@@ -1091,7 +1112,13 @@ class JRService:
                     return PreverifyResult("cooldown", f"巨人冷却({cd}s)")
 
                 kind = classify_message(reply)
+                if kind == "banned":
+                    await self.db.set_jr_banned(account.phone, True)
+                    log.warning("巨人预验证检测到协议号已封禁，已自动隔离 phone_tail=%s", account.phone[-4:])
+                    return PreverifyResult("banned", "账户已封禁（已自动隔离）")
                 if kind in ("result", "empty") or (kind != "manual" and is_basic_info_only(reply, JR_PREVERIFY_PROBE)):
+                    if live_meta.get("jr_banned"):
+                        await self.db.set_jr_banned(account.phone, False)
                     if not is_member:
                         await self.db.set_jr_cooldown(account.phone, time.time() + JR_FREE_COOLDOWN_SECONDS)
                     await self.db.set_jr_preverify_date(account.phone, today)
@@ -1141,6 +1168,8 @@ class JRService:
                         passed = bool(next_msg and "验证通过" in (getattr(next_msg, "text", "") or ""))
                     if passed:
                         # 验证通过即止步，不重发探测词，避免白扣额度或积分
+                        if live_meta.get("jr_banned"):
+                            await self.db.set_jr_banned(account.phone, False)
                         if not is_member:
                             await self.db.set_jr_cooldown(account.phone, time.time() + JR_FREE_COOLDOWN_SECONDS)
                         await self.db.set_jr_preverify_date(account.phone, today)
@@ -1198,8 +1227,16 @@ class JRService:
                 results = await self.preverify_all(force=False, stagger=True)
                 passed = sum(1 for _, r in results if r.status == "passed")
                 ok = sum(1 for _, r in results if r.status == "already_ok")
+                banned = sum(1 for _, r in results if r.status == "banned")
                 failed = sum(1 for _, r in results if r.status == "failed")
-                log.info("巨人每日自动预验证完成：通过 %d，免验 %d，失败 %d，总计 %d", passed, ok, failed, len(results))
+                log.info(
+                    "巨人每日自动预验证完成：通过 %d，免验 %d，封禁 %d，失败 %d，总计 %d",
+                    passed,
+                    ok,
+                    banned,
+                    failed,
+                    len(results),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

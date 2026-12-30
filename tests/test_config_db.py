@@ -73,3 +73,13 @@ async def test_database_lifecycle_and_cache(tmp_path):
         assert cached is not None and cached.text == "hello"
     finally:
         await db.close()
+
+
+@pytest.mark.parametrize("name", ["bot", "bot/cache", "tests", ".venv", "data/cache", "sessions/cache", "logs/cache", "../cache"])
+def test_reject_misplaced_cache(tmp_path, name):
+    with pytest.raises(ConfigError):
+        Config.load(tmp_path, _base_env(tmp_path, CACHE_DIR=name))
+
+
+def test_production_cache_layout(tmp_path):
+    assert Config.load(tmp_path, _base_env(tmp_path, CACHE_DIR=".jr_cache_files")).cache_dir == tmp_path / ".jr_cache_files"
