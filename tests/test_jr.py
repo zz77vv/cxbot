@@ -28,6 +28,8 @@ def _make_cfg(tmp_path: Path) -> Config:
         max_concurrency=1,  # 设为 1 验证全局 RPC 信号量只在 RPC 调用期间占用
         reply_timeout=5.0,
         export_timeout=5.0,
+        jr_captcha_delay_min=0.0,
+        jr_captcha_delay_max=0.0,
     )
 
 
@@ -315,3 +317,61 @@ def test_seconds_until_next_preverify_targets_beijing_window():
     target_dt = datetime.fromtimestamp(now_dt.timestamp() + delay, BEIJING_TZ)
     assert target_dt.date().isoformat() == "2026-11-30"
     assert target_dt.hour == 0 and 5 <= target_dt.minute <= 35
+
+
+async def test_jr_single_candidate_skips_balance_and_captcha_respects_human_delay(tmp_path):
+    cfg = Config(
+        bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234",
+        admin_id=100,
+        api_id=1,
+        api_hash="0123456789abcdef0123456789abcdef",
+        database=tmp_path / "bot.db",
+        sessions_dir=tmp_path / "sessions",
+        log_file=tmp_path / "bot.log",
+        cache_dir=tmp_path / "cache",
+        max_concurrency=1,
+        reply_timeout=5.0,
+        export_timeout=5.0,
+        jr_captcha_delay_min=0.08,
+        jr_captcha_delay_max=0.10,
+    )
+    db = await Database(cfg.database).open()
+    try:
+        verify_msg = _msg(2, "安全验证，请点击下图", buttons=[[_btn("甲"), _btn("乙")]], media=object())
+        verify_msg.click = AsyncMock(return_value=SimpleNamespace(message="验证通过"))
+        ok_reply = _msg(4, "🔍共1条信息\n结果")
+        client = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(side_effect=[_msg(1, "q", out=True), _msg(3, "q", out=True)]),
+            get_messages=AsyncMock(side_effect=[[verify_msg], [ok_reply]]),
+            download_media=AsyncMock(return_value=b"fake-img"),
+        )
+        pool = UserbotPool(cfg, db)
+        pool.accounts["10001"] = Account("10001", tmp_path / "1.session", client, AccountState.ONLINE)
+        balances = SimpleNamespace(query=AsyncMock(), invalidate=lambda *a, **kw: None)
+        ocr = SimpleNamespace(recognize_captcha=AsyncMock(return_value=(0, "甲", 0.96)))
+        jr = JRService(cfg, db, pool, balances, ocr)
+
+        import time as _time
+        t0 = _time.monotonic()
+        res = await jr.query("human_delay_test")
+        elapsed = _time.monotonic() - t0
+        assert res.ok and res.kind == "text"
+        # 仅剩 1 个候选号时不发 /balance
+        balances.query.assert_not_awaited()
+        # 验证码点击前经过拟人延迟
+        assert elapsed >= 0.075
+    finally:
+        await db.close()
+
+
+def test_generate_preverify_probe_is_valid_and_randomized():
+    import random
+    import re
+    from bot.jr import JR_PREVERIFY_PROBE, generate_preverify_probe
+
+    probes = {generate_preverify_probe(random.Random(i)) for i in range(20)}
+    assert len(probes) > 10
+    assert JR_PREVERIFY_PROBE not in probes
+    for p in probes:
+        assert re.fullmatch(r"\d{17}[0-9X]", p)

@@ -200,13 +200,17 @@ class BotApp:
             await self.application.updater.start_polling(drop_pending_updates=False)
 
             self.checkins.ensure_scheduled(self._spawn, supervise=self._supervise)
-            for name, factory in (
+            bg_workers = [
                 ("account-monitor", self.pool.monitor_loop),
                 ("login-cleanup", self.login.cleanup_loop),
                 ("cache-purge", self._cache_purge_loop),
-                ("jr-preverify", self.jr.preverify_loop),
                 ("heartbeat", self._heartbeat_loop),
-            ):
+            ]
+            if self.cfg.jr_auto_preverify:
+                bg_workers.append(("jr-preverify", self.jr.preverify_loop))
+            else:
+                log.info("巨人每日自动预验证已关闭（按需触发验证）")
+            for name, factory in bg_workers:
                 self._spawn(self._supervise(factory, name), name=name)
             log.info("cxbot v3 启动完成，已加载协议号: %d", len(self.pool.accounts))
 

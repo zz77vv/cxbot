@@ -33,6 +33,8 @@ def _cfg(tmp_path) -> Config:
         cache_dir=tmp_path / "cache",
         reply_timeout=5.0,
         export_timeout=5.0,
+        jr_captcha_delay_min=0.0,
+        jr_captcha_delay_max=0.0,
     )
 
 
@@ -211,7 +213,8 @@ async def test_jr_full_free_account_switches_to_next_before_submit(tmp_path):
         assert res.ok and "姓名：乙" in res.text
         client_a.send_message.assert_not_awaited()
         client_b.send_message.assert_awaited_once()
-        assert [call.args[0].phone for call in balances.query.await_args_list] == ["10002"]
+        # 仅剩 10002 一个候选号时直接跳过 /balance，避免多余指令
+        balances.query.assert_not_awaited()
         assert await db.all_jr_daily_usage() == {
             "10001": JR_FREE_DAILY_LIMIT,
             "10002": 1,
@@ -355,7 +358,9 @@ async def test_jr_preverify_marks_already_ok_for_real_text_or_empty_reply(tmp_pa
         res = await jr.preverify_account(acc)
 
         assert res.status == "already_ok"
-        assert client.send_message.await_args.args == (JR.username, JR_PREVERIFY_PROBE)
+        sent_target, sent_probe = client.send_message.await_args.args
+        assert sent_target == JR.username
+        assert len(sent_probe) == 18 and sent_probe[:17].isdigit() and sent_probe[17] in "0123456789X"
         meta = await db.get_account_meta("10001")
         assert meta["jr_preverify_date"] == beijing_date()
         assert await db.all_jr_daily_usage() == {"10001": 1}

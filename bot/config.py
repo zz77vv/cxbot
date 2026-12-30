@@ -55,6 +55,9 @@ class Config:
     login_ttl: float = 300.0
     reconnect_interval: float = 60.0
     shutdown_timeout: float = 20.0
+    jr_auto_preverify: bool = False
+    jr_captcha_delay_min: float = 2.0
+    jr_captcha_delay_max: float = 4.5
 
     @classmethod
     def load(cls, root: Path | None = None, environ: dict[str, str] | None = None) -> Config:
@@ -87,6 +90,22 @@ class Config:
                 return val
             except (TypeError, ValueError):
                 raise ConfigError(f"{name} 必须为非负整数") from None
+
+        def nonneg_float(name: str, default: float = 0.0) -> float:
+            raw = env.get(name, default)
+            try:
+                val = float(raw)
+                if val < 0 or not math.isfinite(val):
+                    raise ValueError
+                return val
+            except (TypeError, ValueError):
+                raise ConfigError(f"{name} 必须为非负数") from None
+
+        def flag(name: str, default: bool = False) -> bool:
+            raw = env.get(name)
+            if raw is None or not str(raw).strip():
+                return default
+            return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
         def resolve_path(name: str, default: str) -> Path:
             raw = env.get(name, default).strip()
@@ -121,7 +140,12 @@ class Config:
             login_ttl=pos("LOGIN_TTL", 300.0, float),
             reconnect_interval=pos("RECONNECT_INTERVAL", 60.0, float),
             shutdown_timeout=pos("SHUTDOWN_TIMEOUT", 20.0, float),
+            jr_auto_preverify=flag("JR_AUTO_PREVERIFY", False),
+            jr_captcha_delay_min=nonneg_float("JR_CAPTCHA_DELAY_MIN", 2.0),
+            jr_captcha_delay_max=nonneg_float("JR_CAPTCHA_DELAY_MAX", 4.5),
         )
+        if cfg.jr_captcha_delay_max < cfg.jr_captcha_delay_min:
+            raise ConfigError("JR_CAPTCHA_DELAY_MAX 不得小于 JR_CAPTCHA_DELAY_MIN")
 
         raw_cache = Path(env.get("CACHE_DIR", "cache").strip()).expanduser()
         cache = cfg.cache_dir

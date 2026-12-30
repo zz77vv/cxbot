@@ -62,6 +62,27 @@ ACCOUNT_WAIT_TIMEOUT = 180.0
 MEMBERSHIP_RECHECK_INTERVAL = 86400.0
 EMPTY_CACHE_SENTINEL = "__JR_EMPTY__"
 JR_PREVERIFY_PROBE = "110101199001011234"
+_PROBE_AREA_CODES = (
+    "110101", "110105", "110108", "120101", "310101", "310104", "310115",
+    "320102", "320508", "330102", "330106", "340102", "350102", "370102",
+    "410102", "420102", "430102", "440103", "440106", "440303", "440304",
+    "500103", "510104", "530102", "610102",
+)
+_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+_ID_CHECKS = "10X98765432"
+
+
+def generate_preverify_probe(rng: random.Random | None = None) -> str:
+    """生成随机合法校验位的 18 位探测号，避免多号发送相同固定值触发上游风控。"""
+    r = rng or random
+    area = r.choice(_PROBE_AREA_CODES)
+    year = r.randint(1972, 2001)
+    month = r.randint(1, 12)
+    day = r.randint(1, 28)
+    seq = r.randint(100, 999)
+    body = f"{area}{year:04d}{month:02d}{day:02d}{seq:03d}"
+    check = _ID_CHECKS[sum(int(ch) * w for ch, w in zip(body, _ID_WEIGHTS)) % 11]
+    return body + check
 
 ProgressCallback = Callable[[str], Awaitable[None]]
 
@@ -438,14 +459,22 @@ class JRService:
                 candidates.append(acc)
 
             if candidates:
+                # 仅剩 1 个可用候选号时无需先发 /balance 排序，减少多余机器指令与耗时
+                if len(candidates) == 1:
+                    return candidates[0], "", False
                 bal_results = await asyncio.gather(
                     *(self.balances.query(acc, JR, use_cache=True) for acc in candidates)
                 )
                 if any(r.rate_limited for r in bal_results):
                     return None, "查询积分时触发电报限流，已停止调度。", True
+                today = beijing_date(now)
                 ranked = sorted(
                     ((acc, r.value) for acc, r in zip(candidates, bal_results) if r.ok and r.value is not None),
-                    key=lambda item: -item[1],
+                    key=lambda item: (
+                        0 if meta_map.get(item[0].phone, {}).get("jr_membership") == "member" else 1,
+                        0 if meta_map.get(item[0].phone, {}).get("jr_preverify_date") == today else 1,
+                        -item[1],
+                    ),
                 )
                 if ranked:
                     return ranked[0][0], "", False
@@ -481,6 +510,19 @@ class JRService:
         )
         return reply, sent.id
 
+    async def _human_captcha_pause(self, started_mono: float) -> None:
+        """模拟真人看图耗时再点击验证码按钮，避免 0.1s 级秒点触发上游风控。"""
+        lo = float(getattr(self.cfg, "jr_captcha_delay_min", 2.0))
+        hi = float(getattr(self.cfg, "jr_captcha_delay_max", 4.5))
+        if hi < lo:
+            hi = lo
+        if hi <= 0:
+            return
+        target = random.uniform(lo, hi)
+        remain = target - (time.monotonic() - started_mono)
+        if remain > 0:
+            await asyncio.sleep(remain)
+
     async def _solve_verification(
         self, client, account: Account, current_msg, original_query: str, on_progress: ProgressCallback | None
     ):
@@ -494,6 +536,7 @@ class JRService:
             cands = extract_captcha_candidates(msg, only_callback=True)
             if not cands or not getattr(msg, "media", None):
                 break
+            attempt_started = time.monotonic()
             try:
                 async with self.pool.rpc_slot():
                     img_bytes = await asyncio.wait_for(
@@ -514,6 +557,7 @@ class JRService:
                             f"🔐 第 {attempt}/{OCR_MAX_ATTEMPTS} 次识别未通过，随机点选换新图重试…"
                         )
                     chosen = random.choice(cands)
+                await self._human_captcha_pause(attempt_started)
                 old_sig = msg_signature(msg)
                 async with self.pool.rpc_slot():
                     cb = await asyncio.wait_for(msg.click(chosen.row, chosen.col), self.cfg.reply_timeout)
@@ -1141,10 +1185,11 @@ class JRService:
                                 cooldown_until = time.time() + JR_FREE_COOLDOWN_SECONDS
                                 await self.db.set_jr_cooldown(account.phone, cooldown_until)
                         if not quota_exhausted:
+                            probe = generate_preverify_probe()
                             dispatch_started = False
                             dispatch_started = True
                             sent = await asyncio.wait_for(
-                                client.send_message(JR.username, JR_PREVERIFY_PROBE),
+                                client.send_message(JR.username, probe),
                                 self.cfg.reply_timeout,
                             )
                     except BaseException:
@@ -1190,7 +1235,7 @@ class JRService:
                     await self.db.set_jr_banned(account.phone, True)
                     log.warning("巨人预验证检测到协议号已封禁，已自动隔离 phone_tail=%s", account.phone[-4:])
                     return PreverifyResult("banned", "账户已封禁（已自动隔离）")
-                if kind in ("result", "empty") or (kind != "manual" and is_basic_info_only(reply, JR_PREVERIFY_PROBE)):
+                if kind in ("result", "empty") or (kind != "manual" and is_basic_info_only(reply, probe)):
                     if live_meta.get("jr_banned"):
                         await self.db.set_jr_banned(account.phone, False)
                     if not is_member:
@@ -1205,6 +1250,7 @@ class JRService:
                     cands = extract_captcha_candidates(msg, only_callback=True)
                     if not cands or not getattr(msg, "media", None):
                         return PreverifyResult("failed", "验证码按钮异常")
+                    attempt_started = time.monotonic()
                     async with self.pool.rpc_slot():
                         img_bytes = await asyncio.wait_for(
                             client.download_media(msg, file=bytes), self.cfg.reply_timeout
@@ -1221,6 +1267,7 @@ class JRService:
                         log.info("预验证 OCR 未识别 attempt=%d code=%s，随机点选换新图", attempt, exc.code)
                         chosen = random.choice(cands)
 
+                    await self._human_captcha_pause(attempt_started)
                     old_sig = msg_signature(msg)
                     async with self.pool.rpc_slot():
                         cb = await asyncio.wait_for(

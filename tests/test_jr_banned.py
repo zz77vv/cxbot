@@ -26,6 +26,8 @@ def _make_cfg(tmp_path: Path) -> Config:
         max_concurrency=1,
         reply_timeout=5.0,
         export_timeout=5.0,
+        jr_captcha_delay_min=0.0,
+        jr_captcha_delay_max=0.0,
     )
 
 
@@ -145,13 +147,14 @@ async def test_jr_query_marks_banned_switches_account_and_skips_later(tmp_path):
         assert (await db.get_account_meta(acc1.phone))["jr_banned"] == 1
         assert (await db.get_account_meta(acc2.phone))["jr_banned"] == 0
 
-        # 后续选号应直接跳过已封禁账号，不再查询其余额
+        # 后续选号应直接跳过已封禁账号；仅剩 1 个候选号时也无需再发 /balance
         queried.clear()
         await db.conn.execute("UPDATE accounts SET jr_cooldown_until=0 WHERE phone=?", (acc2.phone,))
         res2 = await service.query("test-banned-switch-2")
         assert res2.ok and res2.kind == "empty"
         assert acc1.phone not in queried
-        assert acc2.phone in queried
+        assert queried == []
+        assert c_ok.send_message.await_count == 2
     finally:
         await db.close()
 

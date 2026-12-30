@@ -35,6 +35,8 @@ def _cfg(tmp_path: Path, **kw) -> Config:
         cache_dir=tmp_path / "cache",
         reply_timeout=5.0,
         export_timeout=5.0,
+        jr_captcha_delay_min=0.0,
+        jr_captcha_delay_max=0.0,
         **kw,
     )
 

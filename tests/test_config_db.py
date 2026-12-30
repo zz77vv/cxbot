@@ -28,6 +28,11 @@ def test_config_allows_any_positive_admin_id(tmp_path):
     cfg = Config.load(root=tmp_path, environ=_base_env(tmp_path, ADMIN_ID="424242"))
     assert cfg.admin_id == 424242
     assert cfg.balance_cache_ttl == 60
+    assert cfg.jr_auto_preverify is False
+    assert cfg.jr_captcha_delay_min == 2.0
+    assert cfg.jr_captcha_delay_max == 4.5
+    cfg_on = Config.load(root=tmp_path, environ=_base_env(tmp_path, JR_AUTO_PREVERIFY="1"))
+    assert cfg_on.jr_auto_preverify is True
 
 
 def test_config_rejects_unsafe_cache_dir(tmp_path):
