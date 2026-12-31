@@ -55,6 +55,7 @@ class Config:
     login_ttl: float = 300.0
     reconnect_interval: float = 60.0
     shutdown_timeout: float = 20.0
+    jr_query_timeout: float | None = None
     jr_auto_preverify: bool = False
     jr_captcha_delay_min: float = 2.0
     jr_captcha_delay_max: float = 4.5
@@ -140,6 +141,7 @@ class Config:
             login_ttl=pos("LOGIN_TTL", 300.0, float),
             reconnect_interval=pos("RECONNECT_INTERVAL", 60.0, float),
             shutdown_timeout=pos("SHUTDOWN_TIMEOUT", 20.0, float),
+            jr_query_timeout=pos("JR_QUERY_TIMEOUT", 45.0, float),
             jr_auto_preverify=flag("JR_AUTO_PREVERIFY", False),
             jr_captcha_delay_min=nonneg_float("JR_CAPTCHA_DELAY_MIN", 2.0),
             jr_captcha_delay_max=nonneg_float("JR_CAPTCHA_DELAY_MAX", 4.5),

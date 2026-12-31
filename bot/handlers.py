@@ -30,15 +30,21 @@ log = logging.getLogger(__name__)
 
 JR_ROUTE_RE = re.compile(r"^/jr(?:@\w+)?(?:\+|\s|$)", re.I)
 JR_PARSE_RE = re.compile(r"^/jr(?:@(?P<bot>\w+))?(?:(?:\+|\s+)(?P<body>.*))?$", re.I | re.S)
+ALL_ROUTE_RE = re.compile(r"^/all(?:@\w+)?(?:\+|\s|$)", re.I)
+ALL_PARSE_RE = re.compile(r"^/all(?:@(?P<bot>\w+))?(?:(?:\+|\s+)(?P<body>.*))?$", re.I | re.S)
+HW_SHORTCUT_CMDS = ("bq", "bq1", "lm", "lm1")
 
 COMMANDS = {
     "start": "显示管理员菜单",
     "help": "显示使用帮助",
+    "all": "双查（同时并发查巨人 + 核武器，支持多行批量）",
     "jr": "巨人查询（支持 /jr+内容 与多行批量）",
+    "hw": "核武器私聊查询（支持多行批量）",
+    "bq1": "核武器补齐快捷方式（等同 /hw /bq1 ...）",
+    "lm1": "核武器猎魔快捷方式（等同 /hw /lm1 ...）",
     "jrpre": "手动预过全账号巨人验证（可加 force 强制）",
     "jrmem": "查看/重置巨人会员标记（不重置冷却、额度、预验记录）",
     "jrban": "查看/筛查/重置巨人封禁协议号（支持 check 与 reset）",
-    "hw": "核武器私聊查询（支持多行批量）",
     "qd": "手动触发全账号签到",
     "jf": "查询全账号各平台积分",
     "status": "查看协议号与运行状态",
@@ -99,6 +105,36 @@ def parse_jr_input(raw_text: str, bot_username: str | None = None) -> str | None
     if m["bot"] and bot_username and m["bot"].casefold() != bot_username.casefold():
         return None
     return (m["body"] or "").strip()
+
+
+def parse_all_input(raw_text: str, bot_username: str | None = None) -> str | None:
+    m = ALL_PARSE_RE.match((raw_text or "").strip())
+    if not m:
+        return None
+    if m["bot"] and bot_username and m["bot"].casefold() != bot_username.casefold():
+        return None
+    return (m["body"] or "").strip()
+
+
+def parse_hw_shortcut_lines(raw_text: str, bot_username: str | None = None) -> tuple[str, list[str]] | None:
+    """把 /bq1 xx冬 3xxxx4（支持多行）解析为核武器实际发送命令列表。"""
+    stripped = (raw_text or "").strip()
+    m = re.match(r"^/(?P<cmd>bq1?|lm1?)(?:@(?P<bot>\w+))?(?:\s+(?P<body>.*))?$", stripped, re.I | re.S)
+    if not m:
+        return None
+    if m["bot"] and bot_username and m["bot"].casefold() != bot_username.casefold():
+        return None
+    cmd = f"/{m['cmd'].lower()}"
+    body = (m["body"] or "").strip()
+    if not body:
+        return cmd, []
+    items: list[str] = []
+    for raw_line in body.splitlines():
+        ln = raw_line.strip()
+        if not ln:
+            continue
+        items.append(ln if ln.startswith("/") else f"{cmd} {ln}")
+    return cmd, list(dict.fromkeys(items))
 
 
 async def sync_admin_menu(bot, admin_id: int) -> None:
@@ -423,16 +459,43 @@ def register_handlers(application: Application, app) -> None:
                     force=True,
                 )
 
-    async def on_hw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def _deliver_hw_result(chat_id: int, bot, editor: ProgressEditor, res, *, prefix_tag: str = "") -> None:
+        tag = f"{prefix_tag} " if prefix_tag else ""
+        if not res.ok:
+            await editor.update(f"❌ {tag}核武器查询失败：{res.reason}", force=True)
+            return
+        if res.kind == "empty":
+            label = f"{tag}核武器{res.text or '查询空'}" if tag else f"核武器{res.text or '查询空'}"
+            if res.from_cache:
+                label += "（缓存）"
+            await editor.update(label, force=True)
+            return
+        if res.kind == "file" and res.file_path:
+            with Path(res.file_path).open("rb") as f:
+                caption = (
+                    f"✅ {tag}核武器查询完成（缓存）"
+                    if res.from_cache
+                    else (f"✅ {tag}核武器查询完成" if tag else None)
+                )
+                await bot.send_document(
+                    chat_id=chat_id,
+                    document=f,
+                    filename=res.file_name,
+                    caption=caption,
+                )
+            try:
+                await editor.message.delete()
+            except TelegramError:
+                await editor.update(
+                    f"✅ {tag}核武器 TXT 已发送（缓存）。" if res.from_cache else f"✅ {tag}核武器 TXT 已发送。",
+                    force=True,
+                )
+            return
+        prefix = f"✅ {tag}核武器查询完成（缓存）\n\n" if res.from_cache else (f"✅ {tag}核武器查询完成\n\n" if tag else "")
+        await _deliver_text(chat_id, bot, editor, prefix + res.text)
+
+    async def _run_hw_lines(update: Update, context: ContextTypes.DEFAULT_TYPE, lines: list[str], req_kind: str = "hw"):
         msg = update.effective_message
-        if not update.effective_chat or update.effective_chat.type != "private":
-            await msg.reply_text("请在机器人私聊中使用 /hw。")
-            return
-        parts = (msg.text or "").split(maxsplit=1)
-        if len(parts) != 2 or not parts[1].strip():
-            await msg.reply_text("用法：/hw 查询内容\n支持多行批量（每行一条）。")
-            return
-        lines = list(dict.fromkeys(ln.strip() for ln in parts[1].splitlines() if ln.strip()))
         is_batch = len(lines) > 1
         # 批量任务仍防重入；单条请求不在这里 fail-fast，交给 HWService 做同键合并/异键忙碌判断。
         if is_batch and (hw_batch_lock.locked() or app.hw.is_busy):
@@ -440,7 +503,7 @@ def register_handlers(application: Application, app) -> None:
             return
 
         chat_id = update.effective_chat.id
-        req_label = f"/hw {_short_label(lines[0])}" if len(lines) == 1 else f"/hw 批量({len(lines)}条)"
+        req_label = f"/{req_kind} {_short_label(lines[0])}" if len(lines) == 1 else f"/{req_kind} 批量({len(lines)}条)"
         batch_guard = hw_batch_lock if is_batch else nullcontext()
 
         async with app.track_request("hw", req_label), batch_guard:
@@ -452,53 +515,43 @@ def register_handlers(application: Application, app) -> None:
                 except asyncio.CancelledError:
                     await _mark_cancelled(editor, "🛑 核武器查询已手动取消并释放。")
                     raise
-                if not res.ok:
-                    await editor.update(f"❌ 核武器查询失败：{res.reason}", force=True)
-                elif res.kind == "file" and res.file_path:
-                    with Path(res.file_path).open("rb") as f:
-                        await context.bot.send_document(
-                            chat_id=chat_id,
-                            document=f,
-                            filename=res.file_name,
-                            caption="✅ 核武器查询完成（缓存）" if res.from_cache else None,
-                        )
-                    try:
-                        await progress.delete()
-                    except TelegramError:
-                        await editor.update(
-                            "✅ 核武器 TXT 已发送（缓存）。" if res.from_cache else "✅ 核武器 TXT 已发送。",
-                            force=True,
-                        )
-                else:
-                    prefix = "✅ 核武器查询完成（缓存）\n\n" if res.from_cache else ""
-                    await _deliver_text(chat_id, context.bot, editor, prefix + res.text)
+                await _deliver_hw_result(chat_id, context.bot, editor, res)
                 return
 
             summary = await msg.reply_text(f"📦 核武器批量查询：共 {len(lines)} 条，逐条执行…")
             summary_ed = ProgressEditor(summary, min_interval=1.0)
-            ok_cnt = fail_cnt = 0
+            ok_cnt = empty_cnt = fail_cnt = 0
             stopped_reason = ""
             try:
                 for idx, item in enumerate(lines, 1):
                     if not app.accepting or app.pool.stopping:
                         stopped_reason = "程序正在关闭"
                         break
-                    await summary_ed.update(f"⏳ 核武器批量第 {idx}/{len(lines)} 条（成功 {ok_cnt}，失败 {fail_cnt}）…")
+                    await summary_ed.update(
+                        f"⏳ 核武器批量第 {idx}/{len(lines)} 条（命中 {ok_cnt}，空 {empty_cnt}，失败 {fail_cnt}）…"
+                    )
                     res = await app.hw.query(item)
                     if res.ok:
-                        ok_cnt += 1
-                        if res.kind == "file" and res.file_path:
-                            with Path(res.file_path).open("rb") as f:
-                                await context.bot.send_document(
-                                    chat_id=chat_id,
-                                    document=f,
-                                    filename=res.file_name,
-                                    caption="✅ 核武器查询完成（缓存）" if res.from_cache else None,
-                                )
+                        if res.kind == "empty":
+                            empty_cnt += 1
+                            await context.bot.send_message(
+                                chat_id=chat_id,
+                                text=f"[{idx}/{len(lines)}] 核武器{res.text or '查询空'}",
+                            )
                         else:
-                            prefix = "✅ 核武器查询完成（缓存）\n\n" if res.from_cache else ""
-                            for chunk in split_text(prefix + res.text):
-                                await context.bot.send_message(chat_id=chat_id, text=chunk)
+                            ok_cnt += 1
+                            if res.kind == "file" and res.file_path:
+                                with Path(res.file_path).open("rb") as f:
+                                    await context.bot.send_document(
+                                        chat_id=chat_id,
+                                        document=f,
+                                        filename=res.file_name,
+                                        caption="✅ 核武器查询完成（缓存）" if res.from_cache else None,
+                                    )
+                            else:
+                                prefix = "✅ 核武器查询完成（缓存）\n\n" if res.from_cache else ""
+                                for chunk in split_text(prefix + res.text):
+                                    await context.bot.send_message(chat_id=chat_id, text=chunk)
                     else:
                         fail_cnt += 1
                         await context.bot.send_message(chat_id=chat_id, text=f"❌ 第 {idx} 条查询失败：{res.reason}")
@@ -506,24 +559,114 @@ def register_handlers(application: Application, app) -> None:
                             stopped_reason = res.reason
                             break
             except asyncio.CancelledError:
-                remain = len(lines) - ok_cnt - fail_cnt
+                remain = len(lines) - ok_cnt - empty_cnt - fail_cnt
                 await _mark_cancelled(
                     summary_ed,
-                    f"🛑 核武器批量已手动取消并释放：成功 {ok_cnt}，失败 {fail_cnt}，未执行 {remain}",
+                    f"🛑 核武器批量已手动取消并释放：命中 {ok_cnt}，空 {empty_cnt}，失败 {fail_cnt}，未执行 {remain}",
                 )
                 raise
 
-            remain = len(lines) - ok_cnt - fail_cnt
+            remain = len(lines) - ok_cnt - empty_cnt - fail_cnt
             if stopped_reason:
                 await summary_ed.update(
-                    f"⚠️ 核武器批量已提前暂停：成功 {ok_cnt}，失败 {fail_cnt}，未执行 {remain}\n原因：{stopped_reason}",
+                    f"⚠️ 核武器批量已提前暂停：命中 {ok_cnt}，空 {empty_cnt}，失败 {fail_cnt}，未执行 {remain}\n原因：{stopped_reason}",
                     force=True,
                 )
             else:
                 await summary_ed.update(
-                    f"✅ 核武器批量完成：共 {len(lines)} 条，成功 {ok_cnt}，失败 {fail_cnt}。",
+                    f"✅ 核武器批量完成：共 {len(lines)} 条，命中 {ok_cnt}，空 {empty_cnt}，失败 {fail_cnt}。",
                     force=True,
                 )
+
+    async def on_hw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        if not update.effective_chat or update.effective_chat.type != "private":
+            await msg.reply_text("请在机器人私聊中使用 /hw。")
+            return
+        parts = (msg.text or "").split(maxsplit=1)
+        if len(parts) != 2 or not parts[1].strip():
+            await msg.reply_text("用法：/hw 查询内容\n支持多行批量（每行一条），也可直接发 /bq1、/lm1。")
+            return
+        lines = list(dict.fromkeys(ln.strip() for ln in parts[1].splitlines() if ln.strip()))
+        await _run_hw_lines(update, context, lines, req_kind="hw")
+
+    async def on_hw_shortcut(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        if not update.effective_chat or update.effective_chat.type != "private":
+            await msg.reply_text("请在机器人私聊中使用该查询指令。")
+            return
+        parsed = parse_hw_shortcut_lines(msg.text, context.bot.username)
+        if parsed is None:
+            return
+        cmd, lines = parsed
+        if not lines:
+            await msg.reply_text(f"用法：{cmd} 查询内容（直接转发核武器，支持多行批量）")
+            return
+        await _run_hw_lines(update, context, lines, req_kind=cmd.lstrip("/"))
+
+    async def on_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        body = parse_all_input(msg.text, context.bot.username)
+        if body is None:
+            return
+        if not body:
+            await msg.reply_text("用法：/all 查询内容 或 /all+查询内容\n同时并发查巨人 + 核武器，支持多行批量。")
+            return
+        lines = list(dict.fromkeys(ln.strip() for ln in body.splitlines() if ln.strip()))
+        chat_id = update.effective_chat.id
+        req_label = f"/all {_short_label(lines[0])}" if len(lines) == 1 else f"/all 批量({len(lines)}条)"
+
+        async def _run_pair(item: str, idx_prefix: str = ""):
+            jr_msg = await msg.reply_text(f"⏳ {idx_prefix}[巨人] 准备查询…")
+            hw_msg = await msg.reply_text(f"⏳ {idx_prefix}[核武器] 准备查询…")
+            jr_ed = ProgressEditor(jr_msg)
+            hw_ed = ProgressEditor(hw_msg)
+
+            async def _do_jr():
+                try:
+                    res = await app.jr.query(
+                        item,
+                        on_progress=lambda t: jr_ed.update(f"{idx_prefix}[巨人] {t}"),
+                    )
+                except asyncio.CancelledError as exc:
+                    await _send_partial(exc, context.bot, chat_id)
+                    await _mark_cancelled(jr_ed, f"🛑 {idx_prefix}[巨人] 已手动取消。")
+                    raise
+                await _deliver_jr_result(chat_id, context.bot, jr_ed, res)
+                return res
+
+            async def _do_hw():
+                try:
+                    res = await app.hw.query(
+                        item,
+                        on_progress=lambda t: hw_ed.update(f"{idx_prefix}[核武器] {t}"),
+                    )
+                except asyncio.CancelledError:
+                    await _mark_cancelled(hw_ed, f"🛑 {idx_prefix}[核武器] 已手动取消。")
+                    raise
+                await _deliver_hw_result(chat_id, context.bot, hw_ed, res, prefix_tag=idx_prefix.strip())
+                return res
+
+            return await asyncio.gather(_do_jr(), _do_hw())
+
+        async with app.track_request("all", req_label):
+            if len(lines) == 1:
+                await _run_pair(lines[0])
+                return
+            summary = await msg.reply_text(f"📦 双查批量（巨人 + 核武器）：共 {len(lines)} 条，逐条双端并发执行…")
+            summary_ed = ProgressEditor(summary, min_interval=1.0)
+            done_cnt = 0
+            try:
+                for idx, item in enumerate(lines, 1):
+                    if not app.accepting or app.pool.stopping:
+                        break
+                    await _run_pair(item, idx_prefix=f"[{idx}/{len(lines)}] ")
+                    done_cnt = idx
+                    await summary_ed.update(f"📦 双查批量进度：{idx}/{len(lines)} 条已完成")
+            except asyncio.CancelledError:
+                await _mark_cancelled(summary_ed, f"🛑 双查批量已手动取消：已完成 {done_cnt}/{len(lines)} 条")
+                raise
+            await summary_ed.update(f"✅ 双查批量完成：共 {done_cnt}/{len(lines)} 条。", force=True)
 
     async def on_release(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
@@ -800,12 +943,14 @@ def register_handlers(application: Application, app) -> None:
     application.add_handler(CommandHandler("qd", on_checkin, block=False))
     application.add_handler(CommandHandler("jf", on_balance, block=False))
     application.add_handler(CommandHandler("hw", on_hw, block=False))
+    application.add_handler(CommandHandler(list(HW_SHORTCUT_CMDS), on_hw_shortcut, block=False))
     application.add_handler(CommandHandler("jrpre", on_jrpre, block=False))
     application.add_handler(CommandHandler("jrmem", on_jrmem, block=False))
     application.add_handler(CommandHandler("jrban", on_jrban, block=False))
     application.add_handler(CommandHandler("login", on_login))
     application.add_handler(CommandHandler("cancel", on_cancel))
-    # block=False 确保 /jr 全自动验证循环不会阻塞其它命令
+    # block=False 确保 /jr 与 /all 查询不会阻塞其它命令
+    application.add_handler(MessageHandler(filters.TEXT & filters.Regex(ALL_ROUTE_RE), on_all, block=False))
     application.add_handler(MessageHandler(filters.TEXT & filters.Regex(JR_ROUTE_RE), on_jr, block=False))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_login_input))
     application.add_error_handler(on_error)

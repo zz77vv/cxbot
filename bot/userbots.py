@@ -159,8 +159,11 @@ async def wait_reply(
     rpc_timeout: float = 30.0,
     rpc_slot=None,
 ) -> Any | None:
-    """只读轮询目标机器人回复（同时监听原消息编辑与新消息，网络瞬断自动重试）。"""
+    """只读轮询目标机器人回复（同时监听原消息编辑与新消息，渐进轮询 + 网络瞬断重试）。"""
+    schedule = (0.25, 0.35, 0.5, 0.8)
+
     async def _poll():
+        step = 0
         while True:
             if original is not None:
                 refreshed = await _read_with_retry(
@@ -183,7 +186,9 @@ async def wait_reply(
             for m in sorted(msgs, key=lambda x: x.id):
                 if m.id > after_id and not getattr(m, "out", False) and predicate(m):
                     return m
-            await asyncio.sleep(interval)
+            sleep_s = min(interval, schedule[min(step, len(schedule) - 1)])
+            step += 1
+            await asyncio.sleep(sleep_s)
 
     try:
         return await asyncio.wait_for(_poll(), timeout)

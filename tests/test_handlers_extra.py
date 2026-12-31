@@ -244,3 +244,18 @@ async def test_jrpre_shows_skipped_label_and_empty_results():
     await on_jrpre(empty_update, empty_context)
     empty_progress.edit_text.assert_awaited_once_with("暂无已登录协议号。")
     empty_context.bot.send_message.assert_not_awaited()
+
+
+def test_parse_all_and_hw_shortcut_commands():
+    from bot.handlers import parse_all_input, parse_hw_shortcut_lines
+
+    assert parse_all_input("/all 13800138000", "mybot") == "13800138000"
+    assert parse_all_input("/all+张三\n李四", "mybot") == "张三\n李四"
+    assert parse_all_input("/all@otherbot 张三", "mybot") is None
+
+    assert parse_hw_shortcut_lines("/bq1 xx冬 3xxxx4", "mybot") == ("/bq1", ["/bq1 xx冬 3xxxx4"])
+    assert parse_hw_shortcut_lines("/bq1@mybot xx冬 3xxxx4\n李四 138####1234\n/lm1 王五", "mybot") == (
+        "/bq1",
+        ["/bq1 xx冬 3xxxx4", "/bq1 李四 138####1234", "/lm1 王五"],
+    )
+    assert parse_hw_shortcut_lines("/lm1", "mybot") == ("/lm1", [])

@@ -500,12 +500,13 @@ class JRService:
             sent = await asyncio.wait_for(
                 client.send_message(JR.username, original_query), self.cfg.reply_timeout
             )
+        query_timeout = self.cfg.jr_query_timeout or self.cfg.reply_timeout
         reply = await wait_reply(
             client,
             JR.username,
             sent.id,
             lambda m: not is_pending_message(m),
-            self.cfg.reply_timeout,
+            query_timeout,
             rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
         )
         return reply, sent.id
@@ -896,13 +897,14 @@ class JRService:
                                 )
                             continue
                         after_id = sent.id
+                        query_timeout = self.cfg.jr_query_timeout or self.cfg.reply_timeout
                         with trace.measure("wait"):
                             reply = await wait_reply(
                                 client,
                                 JR.username,
                                 after_id,
                                 lambda m: not is_pending_message(m),
-                                self.cfg.reply_timeout,
+                                query_timeout,
                                 rpc_timeout=self.cfg.reply_timeout, rpc_slot=self.pool.rpc_slot,
                             )
 

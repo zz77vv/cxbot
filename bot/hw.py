@@ -26,7 +26,17 @@ EXPORT_WAIT = 120.0
 BUSY_WAIT_TIMEOUT = 20.0
 BUSY_POLL_INTERVAL = 1.5
 INSUFFICIENT_COOLDOWN = 900.0  # 盒能不足的账号 15 分钟内跳过，避免批量反复踩坑
+HW_EMPTY_SENTINEL = "__HW_EMPTY__"
 CHARGE_LINE_RE = re.compile(r"消耗\s*[0-9]+\s*盒能")
+POSITIVE_CHARGE_RE = re.compile(r"消耗\s*[1-9][0-9]*\s*盒能")
+POSITIVE_HIT_RE = re.compile(r"命中\s*[1-9][0-9]*\s*条")
+ZERO_HIT_RE = re.compile(r"命中\s*0\s*条")
+REFUND_LINE_RE = re.compile(r"已退还\s*[0-9]+\s*盒能")
+HW_EMPTY_KEYWORDS = ("未找到匹配数据", "未找到相关信息", "未查询到", "查无结果", "暂无匹配", "暂无数据")
+USAGE_ERROR_RE = re.compile(
+    r"^\s*(?:[❌⚠️ℹ️📝]\s*)*(?:用法\s*[:：]|参数错误|格式错误|命令格式|未知命令|不支持的命令)"
+)
+EXPORT_LABEL_STRIP_RE = re.compile(r"^[^\u4e00-\u9fffA-Za-z0-9]+")
 INSUFFICIENT_RE = re.compile(
     r"^\s*(?:[❌⚠️💰💲]\s*)*(?:(?:账户|当前|您的)\s*)*(?:盒能|余额|积分)不足(?:[\s，。！!：:]|$)"
 )
@@ -65,7 +75,7 @@ ProgressCallback = Callable[[str], Awaitable[None]]
 @dataclass(frozen=True)
 class HWResult:
     ok: bool
-    kind: str = "text"  # text | file | error
+    kind: str = "text"  # text | file | empty | error
     text: str = ""
     file_path: str | None = None
     file_name: str | None = None
@@ -79,7 +89,8 @@ def find_hw_export_button(msg) -> tuple[int, int] | None:
     for r, row in enumerate(getattr(msg, "buttons", None) or []):
         for c, btn in enumerate(row):
             raw = getattr(btn, "button", btn)
-            label = (getattr(raw, "text", "") or "").strip().lstrip("📥📤⬇️ ").strip()
+            raw_text = (getattr(raw, "text", "") or "").strip()
+            label = EXPORT_LABEL_STRIP_RE.sub("", raw_text).strip()
             if (
                 isinstance(raw, KeyboardButtonCallback)
                 and not getattr(raw, "requires_password", False)
@@ -87,6 +98,46 @@ def find_hw_export_button(msg) -> tuple[int, int] | None:
             ):
                 matches.append((r, c))
     return matches[0] if len(matches) == 1 else None
+
+
+def is_hw_empty(msg) -> bool:
+    """识别核武器空结果（如 命中0条 / 未找到匹配数据 / 已退还XX盒能），即使附带导出按钮也不再盲点导出。"""
+    text = (getattr(msg, "text", "") or "").strip()
+    if not text or getattr(msg, "document", None):
+        return False
+    if is_hw_insufficient(msg):
+        return False
+    if POSITIVE_HIT_RE.search(text) or POSITIVE_CHARGE_RE.search(text):
+        return False
+    if ZERO_HIT_RE.search(text):
+        return True
+    if any(kw in text for kw in HW_EMPTY_KEYWORDS):
+        return True
+    return bool(REFUND_LINE_RE.search(text))
+
+
+def format_hw_empty_text(msg) -> str:
+    text = (getattr(msg, "text", "") or "").strip()
+    refund = REFUND_LINE_RE.search(text)
+    if refund:
+        return f"查询空（未找到匹配数据，{refund.group(0)}）"
+    return "查询空"
+
+
+def extract_hw_usage_error(msg) -> str:
+    """识别核武器命令用法/参数错误提示（如 用法: /bq ...），立即回传用户而非干等超时。"""
+    text = (getattr(msg, "text", "") or "").strip()
+    if not text or getattr(msg, "media", None) or find_hw_export_button(msg) is not None:
+        return ""
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    if USAGE_ERROR_RE.match(first_line):
+        return text
+    return ""
+
+
+def _is_hw_txt_document(msg) -> bool:
+    fname = (getattr(getattr(msg, "file", None), "name", "") or "").lower()
+    return bool(getattr(msg, "document", None) and fname.endswith(".txt"))
 
 
 def _looks_like_help_line(line: str) -> bool:
@@ -152,6 +203,7 @@ class HWService:
         self._inflight_key: str | None = None
         self._inflight_future: asyncio.Future[HWResult] | None = None
         self._insufficient_until: dict[str, float] = {}
+        self._last_used: dict[str, float] = {}
 
     def clear_insufficient(self, phone: str) -> None:
         self._insufficient_until.pop(phone, None)
@@ -163,6 +215,8 @@ class HWService:
     def _cache_item(result: HWResult) -> CachedResult:
         if result.kind == "file" and result.file_path:
             return CachedResult("file", file_path=result.file_path, file_name=result.file_name)
+        if result.kind == "empty":
+            return CachedResult("text", text=f"{HW_EMPTY_SENTINEL}:{result.text or '查询空'}")
         return CachedResult("text", text=result.text)
 
     async def _get_cached(self, cache_key: str) -> HWResult | None:
@@ -192,6 +246,9 @@ class HWService:
                     )
             return None
         if cached.text:
+            if cached.text.startswith(f"{HW_EMPTY_SENTINEL}:"):
+                body = cached.text.split(":", 1)[1] or "查询空"
+                return HWResult(ok=True, kind="empty", text=body, from_cache=True)
             return HWResult(ok=True, kind="text", text=cached.text, from_cache=True)
         return None
 
@@ -202,8 +259,9 @@ class HWService:
             return
         if result.kind == "file" and not result.file_path:
             return
+        ttl = min(60, self.cfg.hw_cache_ttl) if result.kind == "empty" else self.cfg.hw_cache_ttl
         try:
-            await self.db.set_cache(cache_key, self._cache_item(result), self.cfg.hw_cache_ttl)
+            await self.db.set_cache(cache_key, self._cache_item(result), ttl)
         except Exception as exc:
             log.warning("HW缓存写入异常", exc_info=exc)
 
@@ -294,7 +352,13 @@ class HWService:
                     headline = (getattr(m, "text", "") or "").lstrip().partition("\n")[0]
                     if any(mk in headline for mk in STATUS_MARKERS):
                         return False
-                    if find_hw_export_button(m) is not None or is_hw_insufficient(m):
+                    if (
+                        is_hw_empty(m)
+                        or _is_hw_txt_document(m)
+                        or find_hw_export_button(m) is not None
+                        or is_hw_insufficient(m)
+                        or bool(extract_hw_usage_error(m))
+                    ):
                         return True
                     return bool(extract_hw_text(m))
 
@@ -307,6 +371,7 @@ class HWService:
                     rpc_timeout=self.cfg.reply_timeout,
                     rpc_slot=self.pool.rpc_slot,
                 )
+                self._last_used[account.phone] = time.monotonic()
                 if reply is None:
                     if trace is not None:
                         trace.error = "wait_reply_timeout"
@@ -319,6 +384,26 @@ class HWService:
                     if self.balances is not None:
                         self.balances.set_cached(account.phone, HW.key, 0)
                     return None, "insufficient"
+
+                # 空结果优先拦截（即使上游仍附带导出按钮也不再盲点导出）
+                if is_hw_empty(reply):
+                    if trace is not None:
+                        trace.path = "empty"
+                    return HWResult(ok=True, kind="empty", text=format_hw_empty_text(reply)), "done"
+
+                usage_err = extract_hw_usage_error(reply)
+                if usage_err:
+                    if trace is not None:
+                        trace.error = "usage_error"
+                    return HWResult(ok=False, kind="error", reason=usage_err), "done"
+
+                if _is_hw_txt_document(reply):
+                    if trace is not None:
+                        trace.path = "direct_file"
+                    path, name = await self._download_txt(client, reply)
+                    if self.balances is not None:
+                        self.balances.invalidate(account.phone, HW.key)
+                    return HWResult(ok=True, kind="file", file_path=str(path), file_name=name), "done"
 
                 if btn is not None:
                     if trace is not None:
@@ -515,16 +600,30 @@ class HWService:
 
             idle = [acc for acc in remaining if not acc.lock.locked()]
             if idle:
-                if self.balances is not None:
-                    def _sort_key(acc: Account) -> tuple[int, int]:
+                meta_map: dict[str, dict] = {}
+                if self.db is not None and hasattr(self.db, "all_account_meta"):
+                    try:
+                        meta_map = await self.db.all_account_meta()
+                    except Exception:
+                        meta_map = {}
+
+                def _sort_key(acc: Account) -> tuple[int, int, float, int]:
+                    meta = meta_map.get(acc.phone, {})
+                    # 尽量保留未封禁的巨人会员/主力号给 /jr，优先使用其余协议号分摊 /hw 流量
+                    preserve_for_jr = 1 if (
+                        meta.get("jr_membership") == "member" and not meta.get("jr_banned")
+                    ) else 0
+                    last_used = self._last_used.get(acc.phone, 0.0)
+                    if self.balances is not None:
                         cached = self.balances.peek_cached(acc.phone, HW.key)
                         if cached is None:
-                            return (1, 0)
+                            return (preserve_for_jr, 1, last_used, 0)
                         if cached > 0:
-                            return (0, -cached)
-                        return (2, 0)
+                            return (preserve_for_jr, 0, last_used, -cached)
+                        return (preserve_for_jr, 2, last_used, 0)
+                    return (preserve_for_jr, 1, last_used, 0)
 
-                    idle.sort(key=_sort_key)
+                idle.sort(key=_sort_key)
 
                 for acc in idle:
                     res, outcome = await self._query_with_account(acc, text, on_progress, trace)

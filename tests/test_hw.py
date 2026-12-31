@@ -98,3 +98,96 @@ async def test_hw_export_txt_download(tmp_path):
         assert Path(res.file_path).read_text(encoding="utf-8") == "hw exported lines"
     finally:
         await db.close()
+
+
+async def test_hw_empty_result_with_export_button_skips_export_click(tmp_path):
+    from bot.hw import find_hw_export_button
+
+    cfg = _make_cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        btn = SimpleNamespace(button=KeyboardButtonCallback(text="🗂 导出", data=b"exp"))
+        empty_msg = _hw_msg(
+            11,
+            "📝 破解专用补齐(身份证) · 命中0条\n———————————————\n未找到匹配数据\n已退还90盒能",
+            reply_to=10,
+            buttons=[[btn]],
+        )
+        assert find_hw_export_button(empty_msg) == (0, 0)
+
+        c1 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_hw_msg(10, "/bq1 xx冬 3xxxx4", out=True)),
+            get_messages=AsyncMock(return_value=[empty_msg]),
+        )
+        pool = UserbotPool(cfg, db)
+        pool.accounts["10001"] = Account("10001", tmp_path / "1.session", c1, AccountState.ONLINE)
+
+        hw = HWService(cfg, pool, db=db)
+        res = await hw.query("/bq1 xx冬 3xxxx4")
+        assert res.ok and res.kind == "empty"
+        assert "已退还90盒能" in res.text
+        empty_msg.click.assert_not_awaited()
+    finally:
+        await db.close()
+
+
+async def test_hw_usage_error_returns_immediately(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        usage_msg = _hw_msg(
+            11,
+            "用法: /bq 张三 138####1234\n模糊符: # * x (单字符) % (多字符, 仅姓名)",
+            reply_to=10,
+        )
+        c1 = SimpleNamespace(
+            is_connected=lambda: True,
+            send_message=AsyncMock(return_value=_hw_msg(10, "/bq", out=True)),
+            get_messages=AsyncMock(return_value=[usage_msg]),
+        )
+        pool = UserbotPool(cfg, db)
+        pool.accounts["10001"] = Account("10001", tmp_path / "1.session", c1, AccountState.ONLINE)
+
+        hw = HWService(cfg, pool, db=db)
+        res = await hw.query("/bq")
+        assert not res.ok and res.kind == "error"
+        assert "用法: /bq" in res.reason
+    finally:
+        await db.close()
+
+
+async def test_hw_lru_rotation_preserves_jr_member_account(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    db = await Database(cfg.database).open()
+    try:
+        await db.set_jr_membership("10001", "member")
+        await db.set_jr_banned("10002", True)
+        await db.set_jr_banned("10003", True)
+
+        used: list[str] = []
+
+        def _mk_client(phone: str):
+            async def _send(target, text):
+                used.append(phone)
+                return _hw_msg(10, text, out=True)
+
+            return SimpleNamespace(
+                is_connected=lambda: True,
+                send_message=AsyncMock(side_effect=_send),
+                get_messages=AsyncMock(
+                    return_value=[_hw_msg(11, "查询结果\n姓名：测试\n消耗 2 盒能", reply_to=10)]
+                ),
+            )
+
+        pool = UserbotPool(cfg, db)
+        for p in ("10001", "10002", "10003"):
+            pool.accounts[p] = Account(p, tmp_path / f"{p}.session", _mk_client(p), AccountState.ONLINE)
+
+        hw = HWService(cfg, pool, db=db)
+        r1 = await hw.query("目标1")
+        r2 = await hw.query("目标2")
+        assert r1.ok and r2.ok
+        assert used == ["10002", "10003"]
+    finally:
+        await db.close()
