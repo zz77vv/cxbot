@@ -29,6 +29,7 @@ from .targets import (
     JR_FREE_COOLDOWN_SECONDS,
     JR_FREE_DAILY_LIMIT,
     JR_FREE_EXPORT_KEYWORDS,
+    JR_MAX_BUY_PRICE,
     JR_MAX_PAGES,
     JR_NEXT_PAGE_KEYWORDS,
     JR_PAGE_INTERVAL,
@@ -182,15 +183,37 @@ class PagesCancelled(asyncio.CancelledError):
         self.partial = normalize_full_text("\n\n".join(pages))
 
 
+_BUY_PREFIX_STRIP_RE = re.compile(r"^[^\u4e00-\u9fffA-Za-z0-9]+")
+_BUY_AFTER_RE = re.compile(
+    r"^\s*(?:点击|确认|解锁)?购买(?:查看|数据)?\s*(?::|(?P<opening>\())?\s*(?P<price>[1-9][0-9]{0,2})\s*积分\s*(?(opening)\))\s*$"
+)
+_BUY_BEFORE_RE = re.compile(
+    r"^\s*(?:花费|消耗|支付)?\s*(?P<price>[1-9][0-9]{0,2})\s*积分\s*(?:点击|确认|解锁)?购买(?:查看|数据)?\s*$"
+)
+
+
+def _is_url_button(btn) -> bool:
+    raw = getattr(btn, "button", None)
+    return raw is not None and hasattr(raw, "url") and not hasattr(raw, "data")
+
+
 def approved_price(msg) -> int | None:
-    labels = [b.text for row in (getattr(msg, "buttons", None) or [])
-              for b in row if "购买" in (getattr(b, "text", "") or "")]
+    labels = [
+        getattr(b, "text", "") or ""
+        for row in (getattr(msg, "buttons", None) or [])
+        for b in row
+        if not _is_url_button(b) and "购买" in (getattr(b, "text", "") or "")
+    ]
     if len(labels) != 1:
         return None
-    label = labels[0].translate(str.maketrans("（）：", "():"))
-    match = re.fullmatch(r"\s*[💳💰🛒]?\ufe0f?\s*购买\s*(?::|(?P<opening>\())?\s*(?P<price>[1-9][0-9]?)\s*积分\s*(?(opening)\))\s*", label)
-    if match and int(match["price"]) in JR_BUY_AMOUNTS:
-        return int(match["price"])
+    normalized = labels[0].translate(str.maketrans("（）：", "():"))
+    cleaned = _BUY_PREFIX_STRIP_RE.sub("", normalized).strip()
+    match = _BUY_AFTER_RE.fullmatch(cleaned) or _BUY_BEFORE_RE.fullmatch(cleaned)
+    if not match:
+        return None
+    price = int(match["price"])
+    if 1 <= price <= JR_MAX_BUY_PRICE:
+        return price
     return None
 
 
@@ -198,10 +221,12 @@ def find_buy_button(msg) -> tuple[int, int, str] | None:
     generic = None
     for r, row in enumerate(getattr(msg, "buttons", None) or []):
         for c, btn in enumerate(row):
+            if _is_url_button(btn):
+                continue
             label = getattr(btn, "text", "") or ""
             if "购买" in label:
                 generic = generic or (r, c, label)
-                if any(int(n) in JR_BUY_AMOUNTS for n in re.findall(r"\d+", label)):
+                if any(1 <= int(n) <= JR_MAX_BUY_PRICE for n in re.findall(r"\d+", label)):
                     return r, c, label
     return generic
 
@@ -1015,6 +1040,17 @@ class JRService:
                             price = approved_price(reply)
                             if price is None:
                                 trace.error = "price_blocked"
+                                btn_labels = [
+                                    getattr(b, "text", "") or ""
+                                    for row in (getattr(reply, "buttons", None) or [])
+                                    for b in row
+                                    if "购买" in (getattr(b, "text", "") or "")
+                                ]
+                                log.warning(
+                                    "jr_price_blocked request_id=%s buy_buttons=%r",
+                                    trace.request_id,
+                                    btn_labels,
+                                )
                                 return JRResult(ok=False, kind="error", reason="购买金额不明确或超出允许档位，未点击购买。")
                             if on_progress:
                                 await on_progress(f"💳 正在确认购买（{price} 积分）…")

@@ -10,6 +10,8 @@ from bot.query_log import QueryTrace
 
 @pytest.mark.parametrize("label,price", [
     ("购买 5 积分", 5), ("💳 购买（10积分）", 10), ("购买:50积分", 50),
+    ("🔥 购买 (2 积分)", 2), ("🐠 购买 (2 积分)", 2), ("购买 (1 积分)", 1),
+    ("🔓 10积分购买", 10), ("花费 20 积分购买", 20),
     ("购买(5积分", None), ("购买⑤积分", None), ("购买100积分", None), ("购买5.5积分", None), ("购买", None),
     ("购买 5 元", None), ("购买10积分 续费50积分", None),
 ])
@@ -17,6 +19,16 @@ def test_prices(label, price):
     button = SimpleNamespace(text=label)
     assert jr.approved_price(SimpleNamespace(buttons=[[button]])) == price
     assert jr.approved_price(SimpleNamespace(buttons=[[button, button]])) is None
+
+
+def test_prices_ignores_url_buy_buttons():
+    from telethon.tl.types import KeyboardButtonCallback, KeyboardButtonUrl
+
+    cb = SimpleNamespace(text="🔥 购买 (2 积分)", button=KeyboardButtonCallback(text="🔥 购买 (2 积分)", data=b"buy"))
+    url = SimpleNamespace(text="购买积分", button=KeyboardButtonUrl(text="购买积分", url="https://t.me/shop"))
+    msg = SimpleNamespace(buttons=[[cb], [url]])
+    assert jr.approved_price(msg) == 2
+    assert jr.find_buy_button(msg) == (0, 0, "🔥 购买 (2 积分)")
 
 
 def test_cancel_pages(monkeypatch):
